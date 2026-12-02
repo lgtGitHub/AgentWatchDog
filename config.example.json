@@ -14,7 +14,8 @@
       "stale": 120,
       "backoff": 60,
       "backoff_max": 300,
-      "skip_perm": true
+      "skip_perm": true,
+      "err_patterns": ["Overloaded", "529", "ECONNRESET"]
     },
     {
       "id": "demo0002",
@@ -30,7 +31,8 @@
       "stale": 120,
       "backoff": 60,
       "backoff_max": 300,
-      "skip_perm": true
+      "skip_perm": true,
+      "err_patterns": []
     }
   ],
   "auto_restore": false,

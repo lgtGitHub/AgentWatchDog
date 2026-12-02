@@ -1,11 +1,35 @@
 # 看门狗 — 实现说明
 
-> 当前版本 v3.5（2026-12-02）。应用对外名称已简化为「看门狗」（原「AI 编程助手看门狗」）。
+> 当前版本 v3.6（2026-12-02）。应用对外名称已简化为「看门狗」（原「AI 编程助手看门狗」）。
 > v3.1 修复"目标会话下拉只有一个选项"；v3.2 重构界面并修复一批逻辑缺陷；
 > v3.3 改造日志（运行期实时进度 + 人话措辞）；v3.4 分清"Claude 内部重发"与"看门狗发继续"，
 > 退避参数进界面，锁定会话改用 `--resume <id>` 精确续跑，气泡停留延长到 10 秒；
-> v3.5 修三个"串台级"bug（node 孤儿/续跑串台/CLI 自重试期被插手），新增接管静默门槛。
+> v3.5 修三个"串台级"bug（node 孤儿/续跑串台/CLI 自重试期被插手），新增接管静默门槛；
+> v3.6 错误监测规则化——自定义错误正则（不止 429）、认证错误跳过接管、日志落盘批量化。
 > 优化前请先读本文件末尾的"验证过的关键事实"，避免改坏实测可用的逻辑。
+
+## v3.6 更新摘要（错误监测规则化）
+
+**背景**：此前自动续跑只认 429 限流（`RATE_RE`），其他服务端错误（529 过载、500、代理断连等）
+一律"没正常收尾"停下，需要人手点启动。实际上这些错误和限流一样是"等一等就能继续"的。
+
+| # | 变更 | 说明 |
+|---|---|---|
+| 1 | 自定义错误规则（新功能） | 每个监控项新增 `err_patterns`（字符串数组，每行一条正则，不分大小写）。CLI 输出（托管模式）或会话报错原文（盯会话模式）命中任意一条 → 按 429 同款流程退避续跑。内置 429 限流仍然生效，规则是叠加不是替换。对话框「错误规则」多行编辑 + 保存前逐条 `re.compile` 校验；`Watchdog._compile_err_patterns()` 启动时容错（非法规则跳过并记 warn，不拦监控启动）；`_match_retryable()` 统一判定，返回 `"rate"` / 命中的规则原文 / `None` |
+| 2 | 认证错误跳过接管（盯会话） | 会话停在 401/403（`AUTH_RE`）时，发「继续」也过不了认证，白跑一轮 CLI；现在直接记日志跳过接管，`last_stuck` 指纹已更新所以冷却机制会压制后续巡检的重复提示，每个冷却期只提醒一次 |
+| 3 | `[重发]` 文案不再硬说 429 | `SessionTail` 统计的 `api_error` 可能是 500/529 等任何服务端错误，原先一律显示"429 配额满"；现在取报错原文（`_sess_error_of`）展示真实原因 |
+| 4 | 日志落盘批量化 | 原先每条日志 open/append/close 一次文件；现在 `log()` 只入队，`_pump_log()` 每 200ms 批量写一次（`_file_log_batch`），关窗前在 `_on_close` 补一次尾刷，最后 200ms 的日志不丢 |
+| 5 | 杂项 | "限速"列/统计改名"命中"（口径=触发自动续跑的错误命中数，含自定义规则）；`loop_watch` 增加 codex 引擎守卫（手改 config 出现 codex+watch 组合时报错退出而不是拿 Claude 会话目录乱盯）；放弃文案显示最后命中的原因（限流/报错/规则「xxx」）；版本号对齐（代码注释已写 v3.6 而 VERSION 停在 3.5 的不一致一并修正） |
+
+**配置示例**：
+```json
+"err_patterns": ["Overloaded", "529", "Internal server error", "ECONNRESET"]
+```
+存量配置无此字段 → 默认 `[]`，行为与 v3.5 完全一致。
+
+**匹配语义**：`RATE_RE` 优先；命中多条自定义规则时返回列表中靠前的那条（用于日志展示，不区分优先级）。
+盯会话模式的"卡死检测"（`claude_stuck`）本身认所有 `api_error` 记录，规则化后额外多两件事：
+认证错误跳过接管；命中自定义规则时日志标注是哪条规则。
 
 ## v3.5 更新摘要（防串台三连修）
 
@@ -25,17 +49,20 @@
 
 ## 项目文件
 ```
-AgentWatchDog/
+C:\Users\Administrator\WatchdogApp\
 ├── watchdog_app.pyw            # 主程序（单文件，tkinter GUI，约 2100 行）
+├── watchdog_app_v31_backup.pyw # v3.1 原版备份（回滚用）
 ├── watchdog.ico                # 应用图标（多尺寸 16~256，圆角白底）
 ├── watchdog.png                # 256px 图标，界面顶栏 logo 用
 ├── icon_source.png             # 图标原始素材（改图标时从这里重新生成）
-├── config.example.json         # 配置示例（字段说明见 README）
-├── config.json                 # 配置持久化（首启自动生成，不入库）
-├── logs/watchdog-YYYYMMDD.log  # 每日日志文件（运行时生成，不入库）
-└── docs/
-    ├── IMPLEMENTATION.md       # 本文件——开发笔记
-    └── screenshot-*.png       # 主界面 / 日志 / 对话框截图
+├── watchdog_ico_backup.ico     # 旧图标备份
+├── config.json                 # 配置持久化（monitors 数组 + 全局选项）
+├── config_v31_backup.json      # 配置备份
+├── screenshot_v34.png          # v3.4 主界面截图
+├── screenshot_logs_v34.png     # v3.4 日志样例（[执行]/[重发]/[完成]）
+├── screenshot_dialog_v34.png   # v3.4 监控项对话框（含退避等待）
+├── logs\watchdog-YYYYMMDD.log  # 每日日志文件
+└── 桌面快捷方式: C:\Users\Administrator\Desktop\看门狗.lnk（pylnk3 生成）
 ```
 
 ## v3.4 更新摘要（分清"内部重发"与"发继续"）
@@ -155,10 +182,10 @@ big.save("watchdog.ico", format="ICO",
 ```
 
 ## 运行环境约束
-- 需要用带 tkinter 的 Python 3 运行（开发机为 3.14）。注意：机器上装了多套 Python 时，
-  `python` 命令可能解析到没有 tkinter 的那一套，先用 `python -c "import tkinter"` 确认。
-- 程序本身无第三方依赖；生成桌面快捷方式可选用 pylnk3（`pip install pylnk3`）。
-- 目标 CLI：claude / codex 均为 npm 全局安装（Windows 下是 `npm` 目录里的 `.cmd` shim）。
+- 必须用 `C:\Python314\pythonw.exe` 运行（3.14 带 tkinter；机器上 WorkBuddy 内置的
+  Python 3.13 没有 tkinter，`python` 命令默认解析到那套，注意别改错解释器）。
+- pylnk3 已 pip 安装到 Python314（生成桌面快捷方式用，程序本身无第三方依赖）。
+- 目标 CLI：claude / codex 均为 npm 全局安装（`C:\Users\Administrator\AppData\Roaming\npm\*.cmd`）。
 - 中文 Windows：`tasklist` 等输出为 GBK，需显式 `decode('gbk')`。
 - 环境变量 `WATCHDOG_PORT` 可改单实例端口（仅调试/并行测试用）。
 
@@ -201,7 +228,7 @@ big.save("watchdog.ico", format="ICO",
 ### Claude 会话卡死检测（claude_stuck）
 - 会话目录：`~/.claude/projects/<编码路径>/*.jsonl`，编码规则 = `re.sub(r'[^A-Za-z0-9]', '-', 路径)`
   （注意：下划线会变成连字符，如 `dsp_web` → `C--Users-Administrator-IdeaProjects-dsp-web`）
-- 读末尾 64KB，取最后一行：
+- 读末尾 128KB，取最后一行：
   - 含 `"subtype":"api_error"` → 卡死（同时提取 error.formatted 作为报错摘要）
   - 含 `<synthetic>`（模型名）→ 卡死（Claude Code 显示错误提示的合成消息）
 - 429 限速在会话文件中的真实形态：
@@ -217,11 +244,13 @@ big.save("watchdog.ico", format="ICO",
 RATE_RE = re.compile(r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota", re.I)
 AUTH_RE = re.compile(r"\b401\b|Unauthorized|authentication|invalid.{0,20}key|forbidden", re.I)
 ```
-- 限速命中 → 退避重试；认证命中 → **不重试**，直接报错停止；其他 → 记退出码结束本轮
+- 三层判定（`Watchdog._match_retryable`）：**限速命中 → 退避重试**；**自定义规则命中（`err_patterns`）→ 同样退避重试**；
+  认证命中 → **不重试**（托管模式直接报错停止；盯会话模式跳过接管，冷却期内不重复提示）；
+  其他 → 记退出码结束本轮。
 
 ### 续跑策略（_continue_loop）
-- 检测到限速 → 退避等待（默认首次 60s，指数 ×2，封顶 300s；对话框「退避等待」可直接改 `backoff` / `backoff_max`）→ 发"继续"续跑同一会话
-- 成功条件：输出不再匹配 RATE_RE；退出码 0 视为该轮完成
+- 检测到限速或自定义错误规则命中 → 退避等待（默认首次 60s，指数 ×2，封顶 300s；对话框「等待与静默」可直接改 `backoff` / `backoff_max`）→ 发"继续"续跑同一会话
+- 成功条件：输出既不匹配 RATE_RE 也不命中任何 `err_patterns`；退出码 0 视为该轮完成
 - 失败到 max_retry 次放弃本触发，回到巡检循环
 - 只有 `[执行]` 会往对话写 1 条「继续」；`[重发]` 是 Claude 进程内部的请求重发，不写消息
 
@@ -241,7 +270,7 @@ AUTH_RE = re.compile(r"\b401\b|Unauthorized|authentication|invalid.{0,20}key|for
 ## 剩余已知弱点
 1. **无交互会话共存检测**（v3.5 已有低成本缓解）：静默门槛挡得住"CLI 还在自己重试"的窗口，
    但识别不了"用户正手动开着这个会话"；彻底解决需进程级检测（查进程命令行归属哪个会话）。
-2. **巡检 I/O**：每次读末尾 64KB 并 decode，可记录上次文件 offset 做增量读取。
+2. **巡检 I/O**：每次读末尾 128KB 并 decode，可记录上次文件 offset 做增量读取。
 3. **无托盘最小化/开机自启**（pystray、注册表 Run 项）。目前"启动时恢复上次运行"只是应用内开关。
 4. **统计不持久化**：重启后巡检/续跑计数归零；状态栏已标注"本会话"。
 5. **单次 CLI 无超时**：子进程若既不输出也不退出，只能靠用户点停止。

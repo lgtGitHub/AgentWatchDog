@@ -14,6 +14,9 @@
 - v3.5：停止改按进程树杀（npm .cmd 只是 shim，terminate 杀不掉 node，会话会被孤儿继续写）；
         续跑目标钉死为触发时的那个会话（--resume），不再 --continue 串到目录里更新的会话；
         盯会话新增"接管静默门槛"——报错太新（CLI 可能还在自己重试）时先不插手
+- v3.6：错误监测规则化——每个监控项可配自定义错误正则（每行一条），命中即自动续跑，
+        不止 429；盯会话停在 401/403 认证错误时跳过无效接管；[重发] 文案不再硬说 429；
+        日志落盘改为批量写入；"限速"列改叫"命中"
 """
 import os
 import re
@@ -37,7 +40,7 @@ CFG_PATH = os.path.join(APP_DIR, "config.json")
 ICON_PATH = os.path.join(APP_DIR, "watchdog.ico")
 ICON_PNG = os.path.join(APP_DIR, "watchdog.png")
 SINGLE_INSTANCE_PORT = int(os.environ.get("WATCHDOG_PORT", "47812"))
-VERSION = "3.5"
+VERSION = "3.6"
 
 RATE_RE = re.compile(
     r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota",
@@ -101,23 +104,61 @@ def list_claude_sessions(proj_dir, limit=30):
     return out
 
 
+# 会话文件尾部会追加这些"记账"记录，它们不是对话内容，却常常写在报错之后。
+# 只盯最后一行就会被它们挡住，把已经 429 死掉的会话误判成"正常"（v3.6 修复）。
+_SESS_META_TYPES = {
+    "last-prompt", "cost-state", "atis-latch", "file-history-snapshot",
+    "summary", "permission-mode", "queued-command", "system-metadata",
+}
+
+
+def _sess_error_of(obj):
+    """从一条会话记录里取报错原文；不是报错记录就返回 None。"""
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("type") == "system" and obj.get("subtype") == "api_error":
+        err = obj.get("error")
+        txt = "api_error"
+        if isinstance(err, dict):
+            txt = err.get("formatted") or err.get("message") or "api_error"
+        return clip_text(str(txt), 110)
+    msg = obj.get("message")
+    synthetic = isinstance(msg, dict) and msg.get("model") == "<synthetic>"
+    if obj.get("isApiErrorMessage") or synthetic:
+        content = (msg or {}).get("content") if isinstance(msg, dict) else None
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("text"):
+                    return clip_text(part["text"], 110)
+        if isinstance(content, str):
+            return clip_text(content, 110)
+        return "错误提示未恢复"
+    return None
+
+
 def claude_stuck(session_file):
+    """会话是否停在报错上：从文件尾往前找"最后一条真实记录"，
+    跳过 last-prompt / cost-state 这类记账行，再判断它是不是报错。"""
     try:
         size = os.path.getsize(session_file)
         with open(session_file, "rb") as fh:
-            fh.seek(max(0, size - 65536))
-            lines = fh.read().decode("utf-8", "replace").strip().splitlines()
-        if not lines:
-            return False, None
-        last = lines[-1]
-        if re.search(r'"subtype"\s*:\s*"api_error"', last):
-            m = re.search(r'"formatted"\s*:\s*"([^"]{0,90})', last)
-            return True, (m.group(1) if m else "api_error")
-        if "<synthetic>" in last:
-            return True, "错误提示未恢复"
-        return False, None
+            fh.seek(max(0, size - 131072))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return False, None
+    for raw in reversed(lines):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue          # 尾部截断的半行，跳过
+        if isinstance(obj, dict) and obj.get("type") in _SESS_META_TYPES:
+            continue          # 记账行，不是对话内容
+        err = _sess_error_of(obj)
+        return (True, err) if err else (False, None)
+    return False, None
 
 
 def fmt_elapsed(sec):
@@ -219,6 +260,7 @@ def default_monitor(**kw):
         "backoff": 60,              # 首次续跑前等待秒数，之后逐次翻倍
         "backoff_max": 300,         # 单次等待上限（翻倍封顶）
         "skip_perm": True,
+        "err_patterns": [],       # 自定义错误正则（每行一条），命中即自动续跑
     }
     cfg.update(kw)
     return cfg
@@ -322,12 +364,13 @@ class SessionTail(threading.Thread):
             now = time.time()
             if self.errors == 1 or now - self._last_err >= 20:
                 self._last_err = now
+                why = _sess_error_of(obj) or "服务端报错"
                 if self.errors == 1:
-                    self.log("[重发] 429 配额满，Claude 自己在重发同一请求（本次第 1 次）", "warn")
+                    self.log(f"[重发] 服务端报错，Claude 自己在重发同一请求（第 1 次）：{why}", "warn")
                     self.log("↳ 这是 CLI 内部重试：不发「继续」，对话里也不会多出消息", "info")
                 else:
-                    self.log(f"[重发] 还在 429，Claude 已内部重发 {self.errors} 次"
-                             f"（这些都不进对话）", "warn")
+                    self.log(f"[重发] 还在报错，Claude 已内部重发 {self.errors} 次"
+                             f"（这些都不进对话）：{why}", "warn")
             return
         if typ != "assistant" or obj.get("isApiErrorMessage"):
             return
@@ -361,6 +404,7 @@ class Watchdog:
         self._sess_file = None       # 当前盯着的会话文件（运行期跟随进度用）
         self._last_run = {}          # 上一次 CLI 运行的结果摘要
         self._resume_sid = ""        # 触发时钉死的续跑目标会话 id（防 --continue 串台）
+        self._err_res = self._compile_err_patterns()   # 自定义错误规则（编译后的正则）
 
     def stop(self):
         self.stop_evt.set()
@@ -368,6 +412,33 @@ class Watchdog:
             p = self._proc
         if p and p.poll() is None:
             self._kill_tree(p)
+
+    def _compile_err_patterns(self):
+        """把配置里的自定义错误规则编成正则；非法的跳过并提示（不拦启动）"""
+        raw = self.cfg.get("err_patterns") or []
+        if isinstance(raw, str):
+            raw = raw.splitlines()
+        out = []
+        for p in raw:
+            p = str(p).strip()
+            if not p:
+                continue
+            try:
+                out.append((p, re.compile(p, re.I)))
+            except re.error:
+                self.log(f"[配置] 错误规则「{clip_text(p, 40)}」不是合法正则，已忽略", "warn")
+        return out
+
+    def _match_retryable(self, text):
+        """CLI 输出/报错文本是否命中"可续跑"错误：内置 429 限流或任一自定义规则。
+        返回 "rate"、命中的规则原文；未命中返回 None。"""
+        t = text or ""
+        if RATE_RE.search(t):
+            return "rate"
+        for p, rex in self._err_res:
+            if rex.search(t):
+                return p
+        return None
 
     @staticmethod
     def _kill_tree(p):
@@ -500,7 +571,7 @@ class Watchdog:
             self.log(f"[完成] 进程正常退出 · 用时 {human_dur(dur)}{detail}", "ok")
         else:
             self.log(f"[完成] 进程结束（退出码 {rc}）· 用时 {human_dur(dur)}{detail}",
-                     "warn" if not RATE_RE.search(out) else "info")
+                     "info" if self._match_retryable(out) else "warn")
         return rc, out
 
     def _current_session_file(self):
@@ -559,13 +630,14 @@ class Watchdog:
         self.log(f"↳ 续跑目标已钉死为会话 {self._resume_sid[:8]}（--resume），"
                  f"不会续到目录里更新的其他会话", "info")
 
-    def _continue_loop(self):
+    def _continue_loop(self, first_hit="rate"):
         engine = self.cfg["engine"]
         backoff = self.cfg.get("backoff", 60)
         cap = self.cfg.get("backoff_max", 300)
         attempt = 0
         max_retry = self.cfg["max_retry"]
         self.stats["rate_hits"] += 1
+        last_hit = first_hit       # 上一轮被打断的原因，决定下一轮续跑的说明文案
         try:
             while attempt < max_retry:
                 if self.stop_evt.is_set():
@@ -582,17 +654,27 @@ class Watchdog:
                 backoff = min(backoff * 2, cap)
 
                 self.phase = f"续跑 #{attempt}"
+                if last_hit == "rate":
+                    why = "上次被限流打断，接着往下做"
+                elif last_hit == "error":
+                    why = "上次会话停在报错上，接着往下做"
+                else:
+                    why = f"上次被错误规则「{clip_text(last_hit, 30)}」打断，接着往下做"
                 rc, out = self._run_cli(engine, "继续", resume=True,
-                                        attempt=attempt, total=max_retry,
-                                        why="上次被限流打断，接着往下做")
+                                        attempt=attempt, total=max_retry, why=why)
                 run = getattr(self, "_last_run", {}) or {}
                 grew, acts = run.get("growth", 0), run.get("actions", 0)
                 if self.stop_evt.is_set():
                     return False
 
-                if RATE_RE.search(out):
+                hit = self._match_retryable(out)
+                if hit:
+                    last_hit = hit
                     self.stats["rate_hits"] += 1
-                    self.log(f"[限速] 第 {attempt} 次续跑被打断：{explain_error(out)}", "error")
+                    if hit == "rate":
+                        self.log(f"[限速] 第 {attempt} 次续跑被打断：{explain_error(out)}", "error")
+                    else:
+                        self.log(f"[自定义错误] 第 {attempt} 次续跑被打断：命中规则「{clip_text(hit, 40)}」", "error")
                     if acts > 0:
                         self.log(f"↳ 这一轮是有进展的（{acts} 条动作，会话 +{human_size(grew)}），"
                                  f"只是没跑完就被掐断", "info")
@@ -600,7 +682,7 @@ class Watchdog:
                         self.log(f"↳ 会话涨了 {human_size(grew)} 但没看到有效动作，"
                                  f"可能一开局就被拦下来了", "info")
                     else:
-                        self.log("↳ 这一轮基本没推进：配额一开局就满了，再试也很难成功", "info")
+                        self.log("↳ 这一轮基本没推进：一开局就被拦下来了，再试也很难成功", "info")
                     continue
                 if AUTH_RE.search(out):
                     self.log(f"[认证错误] {explain_error(out)}", "error")
@@ -614,8 +696,11 @@ class Watchdog:
                     self.log(f"<<< 续跑结束，但没正常收尾（退出码 {rc}）：{why}", "warn")
                     self.log("↳ 不是限速问题，看门狗不会自动重试；需要的话点「启动」再跑一次", "info")
                 return True
-            self.log(f"[放弃] 连续 {max_retry} 次都被限速，这轮先停手", "error")
-            self.log("↳ 建议：等十几分钟让配额恢复、关掉其他在跑的 Claude 窗口；"
+            why_fin = ("限流" if last_hit == "rate" else
+                       "报错" if last_hit == "error" else
+                       "规则「" + clip_text(last_hit, 30) + "」")
+            self.log(f"[放弃] 连续 {max_retry} 次都被错误打断（最后原因：{why_fin}），这轮先停手", "error")
+            self.log("↳ 建议：等十几分钟让服务恢复、关掉其他在跑的 Claude 窗口；"
                      "或在监控项里把「首次等待 / 等待上限」调大，少发几次无效的续跑", "info")
             return False
         finally:
@@ -632,10 +717,14 @@ class Watchdog:
         if self.stop_evt.is_set():
             self.log("[停止] 托管任务已中止", "warn")
             return
-        if RATE_RE.search(out):
-            self.log(f"[限速] 一开局就被限流：{explain_error(out)}；进入自动续跑", "warn")
+        hit = self._match_retryable(out)
+        if hit:
+            if hit == "rate":
+                self.log(f"[限速] 一开局就被限流：{explain_error(out)}；进入自动续跑", "warn")
+            else:
+                self.log(f"[自定义错误] 一开局就命中错误规则「{clip_text(hit, 40)}」；进入自动续跑", "warn")
             self._lock_resume_target(self._last_run.get("t0", time.time()) - 1)
-            self._continue_loop()
+            self._continue_loop(first_hit=hit)
         elif AUTH_RE.search(out):
             self.log(f"[认证错误] {explain_error(out)}；托管结束，重试也没用", "error")
         elif rc == 0:
@@ -646,6 +735,10 @@ class Watchdog:
         self.log("[结束] 托管模式已停止", "ok")
 
     def loop_watch(self):
+        if self.cfg.get("engine") != "claude":
+            self.log("[错误] 盯会话模式只支持 Claude 引擎（codex 会话文件不记录报错事件），"
+                     "请编辑该监控项改用托管模式", "error")
+            return
         interval = self.cfg["interval"]
         proj = self.cfg["proj_dir"]
         sid = (self.cfg.get("session_id") or "").strip()
@@ -711,16 +804,28 @@ class Watchdog:
                                 why = explain_error(err)
                                 if why:
                                     self.log(f"↳ 通俗解释：{why}")
-                            # 触发时把"卡住的这个会话"钉成续跑目标：--continue 只会续目录里最新，
-                            # 退避等待期间用户另开会话就会把「继续」写进别人家的会话
-                            self._resume_sid = os.path.splitext(os.path.basename(f))[0]
-                            self._continue_loop()
-                            # 放弃后刷新指纹：否则下一次巡检会立刻又触发一轮，白跑
-                            try:
-                                st = os.stat(f)
-                                self.last_stuck = ((st.st_size, int(st.st_mtime)), time.time())
-                            except OSError:
-                                pass
+                            if err and AUTH_RE.search(err):
+                                # 401/403：发「继续」也过不了认证，白跑一轮 CLI，跳过接管；
+                                # last_stuck 已更新，冷却机制会压制后续巡检的重复提示
+                                self.log("↳ 认证类错误：自动续跑救不回来，已跳过接管；"
+                                         "请检查 API Key / 登录状态 / 代理后点「启动」再试", "info")
+                            else:
+                                hit = "rate" if (err and RATE_RE.search(err)) else "error"
+                                for p, rex in self._err_res:
+                                    if err and rex.search(err):
+                                        hit = p
+                                        self.log(f"↳ 命中自定义错误规则「{clip_text(p, 40)}」")
+                                        break
+                                # 触发时把"卡住的这个会话"钉成续跑目标：--continue 只会续目录里最新，
+                                # 退避等待期间用户另开会话就会把「继续」写进别人家的会话
+                                self._resume_sid = os.path.splitext(os.path.basename(f))[0]
+                                self._continue_loop(first_hit=hit)
+                                # 放弃后刷新指纹：否则下一次巡检会立刻又触发一轮，白跑
+                                try:
+                                    st = os.stat(f)
+                                    self.last_stuck = ((st.st_size, int(st.st_mtime)), time.time())
+                                except OSError:
+                                    pass
                 else:
                     self.last_stuck = None
                     self.log(f"[巡检] 正常 · 会话 {fsid} · 最近一次更新在 {human_dur(age)}前")
@@ -838,6 +943,23 @@ class MonitorDialog(tk.Toplevel):
         self._spin(bf, "首次等待(秒)", self.v_backoff, 10, 3600)
         self._spin(bf, "等待上限(秒)", self.v_backoff_max, 10, 7200)
         self._spin(bf, "接管静默(秒)", self.v_stale, 0, 3600)
+
+        r += 1
+        r = self._row_label("错误规则", r, top=True)
+        self.txt_errs = tk.Text(body, height=3, width=44, wrap="word", font=self.font_ui,
+                                bg="white", fg=C["text"], relief="flat", bd=0,
+                                highlightthickness=1, highlightbackground=C["border"],
+                                highlightcolor=C["accent"], padx=self.px(8), pady=self.px(6),
+                                insertbackground=C["text"])
+        self.txt_errs.grid(row=r, column=1, columnspan=2, sticky="we", pady=self.px(6))
+        if cfg.get("err_patterns"):
+            self.txt_errs.insert("1.0", "\n".join(cfg["err_patterns"]))
+        r += 1
+        tk.Label(body, text="每行一条正则（不分大小写）：CLI 输出或会话报错命中任意一条就自动续跑。"
+                            "内置 429 限流无需重复填；例：Overloaded、529、Internal server error",
+                 bg=C["card"], fg=C["muted"], font=(self.font_ui[0], 8),
+                 anchor="w", justify="left").grid(row=r, column=1, columnspan=2,
+                                                  sticky="we", pady=(0, self.px(6)))
 
         r += 1
         r = self._row_label("权限", r)
@@ -1024,6 +1146,16 @@ class MonitorDialog(tk.Toplevel):
                                      "接管静默 0~3600 秒（0=报错立即接管）",
                                  parent=self)
             return
+        errs = [l.strip() for l in self.txt_errs.get("1.0", "end").splitlines() if l.strip()]
+        bad = []
+        for p in errs:
+            try:
+                re.compile(p, re.I)
+            except re.error:
+                bad.append(p)
+        if bad:
+            messagebox.showerror("错误", "自定义错误规则不是合法正则：\n" + "\n".join(bad[:3]), parent=self)
+            return
         if not find_cli(self.v_engine.get()):
             if not messagebox.askyesno("提示", f"未在 PATH 中找到 {self.v_engine.get()} 命令，仍要保存吗？",
                                        parent=self):
@@ -1045,6 +1177,7 @@ class MonitorDialog(tk.Toplevel):
             backoff_max=backoff_max,
             stale=stale,
             skip_perm=self.v_skip.get(),
+            err_patterns=errs,
         )
         if not cfg["name"]:
             base = os.path.basename(proj.rstrip("\\/")) or proj
@@ -1131,7 +1264,7 @@ class App(tk.Tk):
         ("session", "目标会话", 88, "center"),
         ("polls", "巡检", 54, "center"),
         ("resumes", "续跑", 54, "center"),
-        ("rate", "限速", 54, "center"),
+        ("rate", "命中", 54, "center"),
         ("elapsed", "运行时长", 80, "center"),
     )
 
@@ -1832,6 +1965,10 @@ class App(tk.Tk):
             w = it["worker"]
             if w and w.is_alive():
                 w.join(timeout=max(0.05, deadline - time.time()))
+        # 关窗前把残余日志刷进文件：pump 停了，最后 200ms 内的日志别丢
+        with self.log_lock:
+            items, self.log_q = self.log_q[:], []
+        self._file_log_batch(items)
         self.destroy()
 
     def _open_logs(self):
@@ -1873,7 +2010,7 @@ class App(tk.Tk):
         rates = sum(it["wd"].stats["rate_hits"] for it in self.monitors.values() if it["wd"])
         self.lbl_count.config(text=f"{n} 个 · {running} 运行中")
         self.lbl_stats.config(text=f"监控 {n} 个 · 运行 {running} 个 · 本会话巡检 {polls} · "
-                                   f"续跑 {resumes} · 限速 {rates}")
+                                   f"续跑 {resumes} · 错误命中 {rates}")
 
     # ---- 日志 ----
     def log(self, mid, name, msg, level="info"):
@@ -1885,7 +2022,6 @@ class App(tk.Tk):
         line = f"[{ts}] [{name}] {msg}" if name else f"[{ts}] {msg}"
         with self.log_lock:
             self.log_q.append((line, level, mid))
-        self._file_log(line)
         if self._should_toast(msg, level):
             self.toast_q.append((name or "看门狗", msg, "error" if level == "error" else
                                  ("ok" if msg.startswith("<<<") and ("成功" in msg or "完成" in msg) else "warn")))
@@ -1900,12 +2036,16 @@ class App(tk.Tk):
             return True
         return False
 
-    def _file_log(self, line):
+    def _file_log_batch(self, items):
+        """日志落盘：按批一次 open/append，别每行开关一次文件"""
+        if not items:
+            return
         try:
             os.makedirs(LOG_DIR, exist_ok=True)
             name = datetime.datetime.now().strftime("watchdog-%Y%m%d.log")
             with open(os.path.join(LOG_DIR, name), "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+                for line, _level, _mid in items:
+                    fh.write(line + "\n")
         except OSError:
             pass
 
@@ -1961,6 +2101,7 @@ class App(tk.Tk):
         with self.log_lock:
             items, self.log_q = self.log_q[:], []
         if items:
+            self._file_log_batch(items)
             self.log_buf.extend(items)
             if len(self.log_buf) > self.LOG_MAX:
                 self.log_buf = self.log_buf[-self.LOG_MAX:]
