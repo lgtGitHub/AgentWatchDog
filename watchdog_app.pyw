@@ -1,0 +1,2114 @@
+# -*- coding: utf-8 -*-
+"""
+看门狗 v3.4 — Claude Code / Codex 限速自动续跑工具
+- 多监控项并行：每项独立 引擎/项目/模式/会话，互不影响，可分别启停
+- 托管模式：任务由本程序启动（claude -p / codex exec），429 限速自动退避续跑
+- 盯会话模式（仅 Claude）：监测最新或指定会话文件，卡死自动发"继续"接管
+- v3.2：界面重构（卡片式布局/可拖拽分栏/列排序/日志过滤/右键菜单/事件气泡）、
+        修复重复触发、重复计数、会话锁丢失、列表闪烁与滚动复位等问题
+- v3.3：日志可读性改造——运行期实时跟随会话文件输出 [进展]、30 秒心跳、结束汇总
+        （用时/会话增长/动作数）、把 429 等术语翻成人话；修复放弃后立刻重复触发
+- v3.4：区分"Claude 内部重发"与"看门狗发继续"，日志说明每次续跑会在对话里留 1 条
+        「继续」；退避参数（首次等待/等待上限）进界面；锁定会话改用 --resume <id>
+        精确续跑；气泡停留延长到 10 秒
+- v3.5：停止改按进程树杀（npm .cmd 只是 shim，terminate 杀不掉 node，会话会被孤儿继续写）；
+        续跑目标钉死为触发时的那个会话（--resume），不再 --continue 串到目录里更新的会话；
+        盯会话新增"接管静默门槛"——报错太新（CLI 可能还在自己重试）时先不插手
+"""
+import os
+import re
+import sys
+import glob
+import json
+import time
+import uuid
+import socket
+import shutil
+import threading
+import subprocess
+import datetime
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk, filedialog, messagebox
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(APP_DIR, "logs")
+CFG_PATH = os.path.join(APP_DIR, "config.json")
+ICON_PATH = os.path.join(APP_DIR, "watchdog.ico")
+ICON_PNG = os.path.join(APP_DIR, "watchdog.png")
+SINGLE_INSTANCE_PORT = int(os.environ.get("WATCHDOG_PORT", "47812"))
+VERSION = "3.5"
+
+RATE_RE = re.compile(
+    r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota",
+    re.I,
+)
+AUTH_RE = re.compile(r"\b401\b|Unauthorized|authentication|invalid.{0,20}key|forbidden", re.I)
+
+C = {
+    "bg": "#eef1f6",
+    "card": "#ffffff",
+    "border": "#dde2ea",
+    "line": "#eef1f5",
+    "text": "#1b2330",
+    "sub": "#5b6675",
+    "muted": "#8b95a4",
+    "accent": "#2f6feb",
+    "accent_dark": "#2158c4",
+    "green": "#12915a",
+    "green_dark": "#0d7347",
+    "red": "#cf4a41",
+    "red_dark": "#ad392f",
+    "orange": "#c07a12",
+    "chip": "#f1f4f9",
+    "chip_hover": "#e5eaf2",
+    "sel": "#d9e6ff",
+}
+
+
+# ---------------- 引擎与会话检测 ----------------
+
+def find_cli(name):
+    for cand in (name + ".cmd", name + ".CMD", name):
+        p = shutil.which(cand)
+        if p:
+            return p
+    return None
+
+
+def encode_project(proj_dir):
+    return re.sub(r"[^A-Za-z0-9]", "-", proj_dir.replace("/", "\\").rstrip("\\/"))
+
+
+def claude_session_dir(proj_dir):
+    return os.path.join(os.path.expanduser("~"), ".claude", "projects", encode_project(proj_dir))
+
+
+def latest_claude_session(proj_dir):
+    files = glob.glob(os.path.join(claude_session_dir(proj_dir), "*.jsonl"))
+    return max(files, key=os.path.getmtime) if files else None
+
+
+def list_claude_sessions(proj_dir, limit=30):
+    """列出项目下的会话：[(session_id, 修改时间字符串, 大小KB)]，新的在前"""
+    files = glob.glob(os.path.join(claude_session_dir(proj_dir), "*.jsonl"))
+    files.sort(key=os.path.getmtime, reverse=True)
+    out = []
+    for f in files[:limit]:
+        sid = os.path.splitext(os.path.basename(f))[0]
+        mt = datetime.datetime.fromtimestamp(os.path.getmtime(f)).strftime("%m-%d %H:%M")
+        out.append((sid, mt, os.path.getsize(f) // 1024))
+    return out
+
+
+def claude_stuck(session_file):
+    try:
+        size = os.path.getsize(session_file)
+        with open(session_file, "rb") as fh:
+            fh.seek(max(0, size - 65536))
+            lines = fh.read().decode("utf-8", "replace").strip().splitlines()
+        if not lines:
+            return False, None
+        last = lines[-1]
+        if re.search(r'"subtype"\s*:\s*"api_error"', last):
+            m = re.search(r'"formatted"\s*:\s*"([^"]{0,90})', last)
+            return True, (m.group(1) if m else "api_error")
+        if "<synthetic>" in last:
+            return True, "错误提示未恢复"
+        return False, None
+    except OSError:
+        return False, None
+
+
+def fmt_elapsed(sec):
+    sec = max(0, int(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def human_dur(sec):
+    """人话版时长：83 -> '1 分 23 秒'"""
+    sec = max(0, int(round(sec)))
+    if sec < 60:
+        return f"{sec} 秒"
+    m, s = divmod(sec, 60)
+    if m < 60:
+        return f"{m} 分" if s == 0 else f"{m} 分 {s:02d} 秒"
+    h, m2 = divmod(m, 60)
+    return f"{h} 小时 {m2:02d} 分"
+
+
+def human_size(n):
+    n = abs(int(n))
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / 1024 / 1024:.2f} MB"
+
+
+def human_clock(ts=None):
+    """把时间戳转成 '14:24:01'"""
+    return datetime.datetime.fromtimestamp(ts if ts else time.time()).strftime("%H:%M:%S")
+
+
+def clip_text(s, limit=110):
+    s = " ".join((s or "").split())
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+def explain_error(text):
+    """把 CLI 输出里的技术错误翻译成一句人话；识别不出就返回空串。"""
+    t = text or ""
+    if RATE_RE.search(t):
+        return "账号每分钟的 token 用量超了（429 限流），不是程序出错"
+    if AUTH_RE.search(t):
+        return "API Key 无效或已过期（401/403 认证失败）"
+    if re.search(r"ENOENT|not found|不是内部或外部命令", t, re.I):
+        return "找不到 claude/codex 命令，可能没装好或不在 PATH 里"
+    if re.search(r"ECONN|ETIMEDOUT|timeout|network|socket", t, re.I):
+        return "网络连不上 Anthropic 服务（超时/断连），可能需要检查代理"
+    return ""
+
+
+def brief_tool(name, inp):
+    """把工具调用压成一句话：调用 Read：ad-pos/index.vue"""
+    inp = inp or {}
+    if name in ("Read", "Write", "Edit", "MultiEdit", "NotebookEdit"):
+        p = inp.get("file_path") or inp.get("notebook_path") or ""
+        return os.path.basename(p) if p else ""
+    if name == "Bash":
+        return clip_text(inp.get("command", ""), 70)
+    if name in ("Glob", "Grep"):
+        return clip_text(inp.get("pattern", ""), 60)
+    if name == "WebFetch":
+        return clip_text(inp.get("url", ""), 60)
+    if name == "Task":
+        return clip_text(inp.get("description", ""), 50)
+    for v in inp.values():
+        if isinstance(v, str) and v.strip():
+            return clip_text(v, 50)
+    return ""
+
+
+def short_path(p):
+    """把用户主目录缩成 ~，长路径保留尾部，便于在窄列里辨认"""
+    if not p:
+        return ""
+    home = os.path.expanduser("~")
+    q = p
+    if home and os.path.normcase(q).startswith(os.path.normcase(home)):
+        q = "~" + q[len(home):]
+    return q.replace("/", "\\")
+
+
+def default_monitor(**kw):
+    cfg = {
+        "id": uuid.uuid4().hex[:8],
+        "name": "",
+        "engine": "claude",
+        "mode": "managed",          # managed / watch
+        "proj_dir": "",
+        "task": "",
+        "session_id": "",           # 空 = 最新会话；否则锁定指定会话
+        "interval": 60,
+        "max_retry": 30,
+        "cooldown": 300,            # 同一卡死状态重复触发的冷却秒数
+        "stale": 120,               # 接管静默门槛：文件这么多秒没动静才接管（0=立即）
+        "backoff": 60,              # 首次续跑前等待秒数，之后逐次翻倍
+        "backoff_max": 300,         # 单次等待上限（翻倍封顶）
+        "skip_perm": True,
+    }
+    cfg.update(kw)
+    return cfg
+
+
+# ---------------- 运行期进度跟随 ----------------
+
+class SessionTail(threading.Thread):
+    """运行期间实时跟随 Claude 的会话 JSONL，把它的动作翻译成日志。
+
+    为什么要它：`claude -p` 在结束前不打印过程，只把最终结果给 stdout，
+    所以续跑期间日志会空白好几分钟（用户看到的就是"卡住了没反应"）。
+    这里换个数据源——直接读它正在写的会话文件，边跑边翻译。
+    """
+
+    SKIP_TYPES = {"attachment", "queue-operation", "file-history-snapshot", "summary"}
+
+    def __init__(self, path, log, stop_evt, t0):
+        super().__init__(daemon=True)
+        self.path = path
+        self.log = log
+        self.stop_evt = stop_evt
+        self.t0 = t0
+        self.base = 0          # 启动时的文件大小
+        self.actions = 0       # 助手动作条数（说了什么 / 调了什么工具）
+        self.errors = 0        # 服务端 429 次数
+        self._off = 0
+        self._buf = b""
+        self._last_log = 0.0
+        self._last_beat = 0.0
+        self._last_err = 0.0
+        self._recent = []
+
+    # --- 外部可读 ---
+    def growth(self):
+        try:
+            return max(0, os.path.getsize(self.path) - self.base)
+        except OSError:
+            return 0
+
+    # --- 线程主体 ---
+    def run(self):
+        try:
+            self.base = os.path.getsize(self.path)
+        except OSError:
+            self.base = 0
+        self._off = self.base
+        now = time.time()
+        self._last_beat = now
+        while not self.stop_evt.is_set():
+            self._pump()
+            now = time.time()
+            # 30 秒一次心跳，但刚有进展就不重复刷
+            if now - self._last_beat >= 30 and now - self._last_log >= 12:
+                self._last_beat = now
+                self.log(f"[运行中] 已跑 {human_dur(now - self.t0)} · {self.actions} 条动作 · "
+                         f"会话增长 {human_size(self.growth())}")
+                self._last_log = now
+            time.sleep(1.0)
+        self._pump()
+
+    def _pump(self):
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            return
+        if size <= self._off:
+            return
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(self._off)
+                chunk = fh.read(size - self._off)
+        except OSError:
+            return
+        self._off += len(chunk)
+        parts = (self._buf + chunk).split(b"\n")
+        self._buf = parts.pop()
+        for raw in parts:
+            self._handle(raw)
+
+    def _emit(self, text):
+        self._recent = (self._recent + [text])[-12:]
+        if self._recent.count(text) > 1:      # 重试会把同一条内容重写，去重
+            return
+        self._last_log = time.time()
+        self.log(text)
+
+    def _handle(self, raw):
+        line = raw.strip()
+        if not line:
+            return
+        try:
+            obj = json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            return
+        typ = obj.get("type")
+        if typ in self.SKIP_TYPES:
+            return
+        if typ == "system" and obj.get("subtype") == "api_error":
+            self.errors += 1
+            now = time.time()
+            if self.errors == 1 or now - self._last_err >= 20:
+                self._last_err = now
+                if self.errors == 1:
+                    self.log("[重发] 429 配额满，Claude 自己在重发同一请求（本次第 1 次）", "warn")
+                    self.log("↳ 这是 CLI 内部重试：不发「继续」，对话里也不会多出消息", "info")
+                else:
+                    self.log(f"[重发] 还在 429，Claude 已内部重发 {self.errors} 次"
+                             f"（这些都不进对话）", "warn")
+            return
+        if typ != "assistant" or obj.get("isApiErrorMessage"):
+            return
+        for block in ((obj.get("message") or {}).get("content") or []):
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind == "text":
+                txt = (block.get("text") or "").strip()
+                if len(txt) > 1:
+                    self.actions += 1
+                    self._emit(f"[进展] 助手：{clip_text(txt)}")
+            elif kind == "tool_use":
+                self.actions += 1
+                brief = brief_tool(block.get("name", ""), block.get("input") or {})
+                self._emit(f"[进展] 调用 {block.get('name', '工具')}" + (f"：{brief}" if brief else ""))
+
+
+# ---------------- 核心 Watchdog（每个监控项一个实例） ----------------
+
+class Watchdog:
+    def __init__(self, cfg, log_fn):
+        self.cfg = cfg
+        self.log = log_fn            # log_fn(msg, level)，由外层补项目名前缀
+        self.stop_evt = threading.Event()
+        self._proc = None
+        self._lock = threading.Lock()
+        self.stats = {"polls": 0, "resumes": 0, "rate_hits": 0}
+        self.phase = "运行中"
+        self.last_stuck = None       # (指纹, 时间戳)，避免同一卡死状态被反复触发
+        self._sess_file = None       # 当前盯着的会话文件（运行期跟随进度用）
+        self._last_run = {}          # 上一次 CLI 运行的结果摘要
+        self._resume_sid = ""        # 触发时钉死的续跑目标会话 id（防 --continue 串台）
+
+    def stop(self):
+        self.stop_evt.set()
+        with self._lock:
+            p = self._proc
+        if p and p.poll() is None:
+            self._kill_tree(p)
+
+    @staticmethod
+    def _kill_tree(p):
+        """npm 的 claude.cmd/codex.cmd 只是 shim，真实进程树是 cmd.exe → node.exe；
+        terminate 只杀 cmd.exe，node 成孤儿继续写会话（再启动就是同会话双进程），必须按树杀。"""
+        if os.name == "nt":
+            try:
+                r = subprocess.run(
+                    ["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=5,
+                )
+                if r.returncode == 0:
+                    return
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            p.terminate()
+        except OSError:
+            pass
+
+    def _sleep_stoppable(self, seconds, countdown=False):
+        end = time.time() + seconds
+        marks = [m for m in (900, 600, 300, 180, 120, 60, 30, 10) if m < seconds] if countdown else []
+        while time.time() < end:
+            if self.stop_evt.is_set():
+                return False
+            left = end - time.time()
+            if marks and left <= marks[0]:
+                self.log(f"[等待] 还剩 {human_dur(marks[0])}")
+                marks.pop(0)
+            time.sleep(min(0.5, max(0.05, left)))
+        return True
+
+    def _run_cli(self, engine, prompt, resume, attempt=None, total=None, why=""):
+        # 续跑目标优先级：配置锁定的会话 > 触发/首轮时钉死的目标 > --continue（目录里最新）。
+        # 只写 --continue 会续到"目录里最新"的那个，等待期间用户另开会话就会串台。
+        sid = ""
+        if resume:
+            if self.cfg.get("mode") == "watch":
+                sid = (self.cfg.get("session_id") or "").strip()
+            if not sid:
+                sid = (self._resume_sid or "").strip()
+        cmd = self._build_cmd(engine, resume, self.cfg.get("skip_perm", True), sid)
+        exe = find_cli(engine)
+        if not exe:
+            self.log(f"[错误] 未找到 {engine} 命令，请确认已安装并在 PATH 中", "error")
+            return 127, ""
+        cmd[0] = exe
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        self._last_run = {}
+
+        # --- 启动说明：让人看懂这行命令到底在干嘛 ---
+        head = f"第 {attempt}/{total} 次" if attempt else "本次"
+        goal = ("接着卡住的会话继续说" if resume else "开一个新会话执行任务")
+        self.log(f"[执行] 启动 {engine} 进程（{head}），{goal}{('：' + why) if why else ''}")
+        self.log(f"↳ 命令：{' '.join(os.path.basename(c) for c in cmd)}")
+        self.log(f"↳ 交互方式：无窗口运行（跑完就退），指令「{clip_text(prompt, 20)}」从 stdin 送进去，"
+                 f"不走命令行参数（免得引号/换行被拆坏）")
+        if resume:
+            self.log("↳ 计次：每启动一次续跑，对话里就多 1 条「继续」；Claude 内部重发不会写进对话")
+        else:
+            self.log("↳ 计次：这次会把任务描述作为新会话的第 1 条消息写进对话")
+        if self.cfg.get("skip_perm", True):
+            self.log("↳ 权限：已跳过确认，不会弹窗卡住（代价是它改文件/执行命令不再问你）")
+
+        t0 = time.time()
+        # 只有"接着已有会话"时才值得跟随会话文件；新开任务的会话要等它建出来
+        sess = self._current_session_file() if resume else None
+        base_size = 0
+        if sess:
+            try:
+                base_size = os.path.getsize(sess)
+            except OSError:
+                base_size = 0
+            self.log(f"↳ 会话：{os.path.splitext(os.path.basename(sess))[0][:8]}"
+                     f"（已有 {human_size(base_size)}），下面边跑边报它做了什么")
+
+        tail = None
+        tail_stop = threading.Event()
+        if sess:
+            tail = SessionTail(sess, self.log, tail_stop, t0)
+            tail.start()
+        try:
+            with self._lock:
+                self._proc = subprocess.Popen(
+                    cmd, cwd=self.cfg["proj_dir"], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    creationflags=flags, text=True, encoding="utf-8", errors="replace",
+                )
+            proc = self._proc
+            try:
+                proc.stdin.write(prompt + "\n")
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            lines = []
+            try:
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if line:
+                        lines.append(line)
+                        self.log("[原始] " + line, "stream")
+                rc = proc.wait()
+            except (OSError, ValueError) as e:
+                lines.append(str(e))
+                rc = -1
+        except OSError as e:
+            self.log(f"[错误] 启动子进程失败: {e}", "error")
+            return 127, ""
+        finally:
+            tail_stop.set()
+            if tail is not None:
+                tail.join(timeout=2.0)
+            with self._lock:
+                self._proc = None
+
+        out = "\n".join(lines)
+        dur = time.time() - t0
+        grew = tail.growth() if tail else 0
+        acts = tail.actions if tail else 0
+        self._last_run = {"rc": rc, "dur": dur, "t0": t0, "growth": grew, "actions": acts,
+                          "internal_retries": tail.errors if tail else 0}
+        detail = f" · 会话 +{human_size(grew)} · {acts} 条动作" if tail else ""
+        if tail is not None and tail.errors:
+            detail += f" · 内部重发 {tail.errors} 次"
+        if self.stop_evt.is_set():
+            self.log(f"[停止] 已中止这次运行（跑了 {human_dur(dur)}）", "warn")
+        elif rc == 0:
+            self.log(f"[完成] 进程正常退出 · 用时 {human_dur(dur)}{detail}", "ok")
+        else:
+            self.log(f"[完成] 进程结束（退出码 {rc}）· 用时 {human_dur(dur)}{detail}",
+                     "warn" if not RATE_RE.search(out) else "info")
+        return rc, out
+
+    def _current_session_file(self):
+        """当前要跟踪的会话文件：优先盯到的那个，其次钉死的续跑目标，否则按配置解析"""
+        f = getattr(self, "_sess_file", None)
+        if f and os.path.isfile(f):
+            return f
+        if self.cfg.get("engine") != "claude":
+            return None
+        proj = self.cfg.get("proj_dir") or ""
+        sid = (self.cfg.get("session_id") or "").strip() or (self._resume_sid or "").strip()
+        if sid:
+            p = os.path.join(claude_session_dir(proj), sid + ".jsonl")
+            return p if os.path.isfile(p) else None
+        return latest_claude_session(proj)
+
+    @staticmethod
+    def _build_cmd(engine, resume, skip_perm, session_id=""):
+        """session_id 非空时精确续该会话；否则续目录下最近的那个"""
+        if engine == "claude":
+            cmd = ["claude", "-p"]
+            if resume:
+                if session_id:
+                    cmd += ["--resume", session_id]
+                else:
+                    cmd.append("--continue")
+            if skip_perm:
+                cmd.append("--dangerously-skip-permissions")
+        else:
+            if resume:
+                cmd = ["codex", "exec", "resume"]
+                cmd += [session_id] if session_id else ["--last"]
+            else:
+                cmd = ["codex", "exec"]
+            cmd.append("--skip-git-repo-check")
+            if skip_perm:
+                cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        return cmd
+
+    def _lock_resume_target(self, since):
+        """托管首轮被限速后，找出这轮任务实际新建的会话并钉死成续跑目标。
+        不钉死的话 --continue 会续"目录里最新"，期间用户在同目录另开 claude 就串台。"""
+        if self.cfg.get("engine") != "claude":
+            return
+        proj = self.cfg.get("proj_dir") or ""
+        try:
+            files = glob.glob(os.path.join(claude_session_dir(proj), "*.jsonl"))
+            fresh = [f for f in files if os.path.getmtime(f) >= since]
+            if not fresh:
+                return
+            created = [f for f in fresh if os.path.getctime(f) >= since]
+            f = max(created or fresh, key=os.path.getmtime)
+        except OSError:
+            return
+        self._resume_sid = os.path.splitext(os.path.basename(f))[0]
+        self.log(f"↳ 续跑目标已钉死为会话 {self._resume_sid[:8]}（--resume），"
+                 f"不会续到目录里更新的其他会话", "info")
+
+    def _continue_loop(self):
+        engine = self.cfg["engine"]
+        backoff = self.cfg.get("backoff", 60)
+        cap = self.cfg.get("backoff_max", 300)
+        attempt = 0
+        max_retry = self.cfg["max_retry"]
+        self.stats["rate_hits"] += 1
+        try:
+            while attempt < max_retry:
+                if self.stop_evt.is_set():
+                    self.log("[停止] 你点了停止，本轮续跑中止", "warn")
+                    return False
+                attempt += 1
+                self.phase = f"退避 {backoff}s #{attempt}"
+                start_at = time.time() + backoff
+                self.log(f"[等待] 第 {attempt}/{max_retry} 次续跑将在 {human_dur(backoff)}后开始"
+                         f"（约 {human_clock(start_at)}）", "warn")
+                if not self._sleep_stoppable(backoff, countdown=True):
+                    self.log("[停止] 你点了停止，本轮续跑中止", "warn")
+                    return False
+                backoff = min(backoff * 2, cap)
+
+                self.phase = f"续跑 #{attempt}"
+                rc, out = self._run_cli(engine, "继续", resume=True,
+                                        attempt=attempt, total=max_retry,
+                                        why="上次被限流打断，接着往下做")
+                run = getattr(self, "_last_run", {}) or {}
+                grew, acts = run.get("growth", 0), run.get("actions", 0)
+                if self.stop_evt.is_set():
+                    return False
+
+                if RATE_RE.search(out):
+                    self.stats["rate_hits"] += 1
+                    self.log(f"[限速] 第 {attempt} 次续跑被打断：{explain_error(out)}", "error")
+                    if acts > 0:
+                        self.log(f"↳ 这一轮是有进展的（{acts} 条动作，会话 +{human_size(grew)}），"
+                                 f"只是没跑完就被掐断", "info")
+                    elif grew >= 2048:
+                        self.log(f"↳ 会话涨了 {human_size(grew)} 但没看到有效动作，"
+                                 f"可能一开局就被拦下来了", "info")
+                    else:
+                        self.log("↳ 这一轮基本没推进：配额一开局就满了，再试也很难成功", "info")
+                    continue
+                if AUTH_RE.search(out):
+                    self.log(f"[认证错误] {explain_error(out)}", "error")
+                    self.log("↳ 这种情况重试没用，已停下。请检查 ANTHROPIC_API_KEY / 登录状态 / 代理", "info")
+                    return False
+                if rc == 0:
+                    self.stats["resumes"] += 1
+                    self.log(f"<<< 续跑成功（第 {attempt} 次），这一回合已经结束，回到巡检", "ok")
+                else:
+                    why = explain_error(out) or "CLI 自己退出了，原因看下面的原始输出"
+                    self.log(f"<<< 续跑结束，但没正常收尾（退出码 {rc}）：{why}", "warn")
+                    self.log("↳ 不是限速问题，看门狗不会自动重试；需要的话点「启动」再跑一次", "info")
+                return True
+            self.log(f"[放弃] 连续 {max_retry} 次都被限速，这轮先停手", "error")
+            self.log("↳ 建议：等十几分钟让配额恢复、关掉其他在跑的 Claude 窗口；"
+                     "或在监控项里把「首次等待 / 等待上限」调大，少发几次无效的续跑", "info")
+            return False
+        finally:
+            self.phase = "巡检中" if self.cfg["mode"] == "watch" else "运行中"
+
+    def loop_managed(self):
+        engine = self.cfg["engine"]
+        self.phase = "执行任务"
+        self._resume_sid = ""
+        self.log(f"[启动] 托管模式：在 {self.cfg['proj_dir']} 下开新会话执行任务")
+        self.log(f"↳ 任务内容：{clip_text(self.cfg['task'], 160)}")
+        rc, out = self._run_cli(engine, self.cfg["task"], resume=False)
+        self.phase = "运行中"
+        if self.stop_evt.is_set():
+            self.log("[停止] 托管任务已中止", "warn")
+            return
+        if RATE_RE.search(out):
+            self.log(f"[限速] 一开局就被限流：{explain_error(out)}；进入自动续跑", "warn")
+            self._lock_resume_target(self._last_run.get("t0", time.time()) - 1)
+            self._continue_loop()
+        elif AUTH_RE.search(out):
+            self.log(f"[认证错误] {explain_error(out)}；托管结束，重试也没用", "error")
+        elif rc == 0:
+            self.log("<<< 托管任务正常完成", "ok")
+        else:
+            self.log(f"<<< 托管任务没正常收尾（退出码 {rc}）："
+                     f"{explain_error(out) or '原因见下面的原始输出'}", "warn")
+        self.log("[结束] 托管模式已停止", "ok")
+
+    def loop_watch(self):
+        interval = self.cfg["interval"]
+        proj = self.cfg["proj_dir"]
+        sid = (self.cfg.get("session_id") or "").strip()
+        cooldown = max(30, int(self.cfg.get("cooldown", 300)))
+        target_desc = f"指定的会话 {sid[:8]}" if sid else "目录里最新的那个会话"
+        self.log(f"[启动] 开始盯 {proj}")
+        self.log(f"↳ 盯的对象：{target_desc}；每 {human_dur(interval)}检查一次")
+        self.log("↳ 判定卡住：会话最后一条是报错（比如 429 限流）或错误提示没恢复，"
+                 "就等一会儿自动发「继续」")
+        while not self.stop_evt.is_set():
+            self.stats["polls"] += 1
+            self.phase = f"巡检 {interval}s"
+            if sid:
+                f = os.path.join(claude_session_dir(proj), sid + ".jsonl")
+                if not os.path.isfile(f):
+                    self.log(f"[巡检] 指定的会话 {sid[:8]} 还没有文件，等它出现")
+                    f = None
+            else:
+                f = latest_claude_session(proj)
+            self._sess_file = f
+            if f:
+                stuck, err = claude_stuck(f)
+                fsid = os.path.basename(f)[:8]
+                try:
+                    age = time.time() - os.path.getmtime(f)
+                except OSError:
+                    age = 0
+                if stuck:
+                    # 接管静默门槛：报错太新说明 CLI 可能还在自己内部重试，
+                    # 此时插手就是双进程同写一个会话；等文件彻底静默再接管（0=立即，旧行为）
+                    gate = max(0, int(self.cfg.get("stale", 120)))
+                    if gate and age < gate:
+                        if time.time() - getattr(self, "_gate_t", 0.0) >= 60:
+                            self._gate_t = time.time()
+                            self.log(f"[巡检] 会话 {fsid} 报错了，但 {human_dur(age)}前刚有动静——"
+                                     f"CLI 可能还在自己重试，先不插手；静默满 {human_dur(gate)}"
+                                     f"还没恢复就接管", "warn")
+                    else:
+                        # 同一文件状态（大小+mtime 未变）在冷却期内不重复续跑，避免空转刷日志
+                        try:
+                            st = os.stat(f)
+                            fp = (st.st_size, int(st.st_mtime))
+                        except OSError:
+                            fp = None
+                        now = time.time()
+                        if (fp and self.last_stuck and fp == self.last_stuck[0]
+                                and now - self.last_stuck[1] < cooldown):
+                            wait = int(cooldown - (now - self.last_stuck[1]))
+                            # 冷却期只在"刚进入"和"快结束时"各提示一次，别每轮都刷
+                            bucket = 0 if wait <= 30 else 1
+                            if getattr(self, "_cooldown_bucket", None) != bucket:
+                                self._cooldown_bucket = bucket
+                                self.log(f"[巡检] 还是同一个卡住状态，没变化；"
+                                         f"{'马上' if bucket == 0 else human_dur(wait) + '后'}再试", "warn")
+                        else:
+                            self._cooldown_bucket = None
+                            self.last_stuck = (fp, now)
+                            desc = ("刚刚报错，没有继续往下走" if age < 5
+                                    else f"已经 {human_dur(age)}没动了，最后一条还是报错")
+                            self.log(f"[巡检] 会话 {fsid} 卡住了：{desc}", "warn")
+                            if err and err != "api_error":
+                                self.log(f"↳ 报错原文：{clip_text(err, 90)}")
+                                why = explain_error(err)
+                                if why:
+                                    self.log(f"↳ 通俗解释：{why}")
+                            # 触发时把"卡住的这个会话"钉成续跑目标：--continue 只会续目录里最新，
+                            # 退避等待期间用户另开会话就会把「继续」写进别人家的会话
+                            self._resume_sid = os.path.splitext(os.path.basename(f))[0]
+                            self._continue_loop()
+                            # 放弃后刷新指纹：否则下一次巡检会立刻又触发一轮，白跑
+                            try:
+                                st = os.stat(f)
+                                self.last_stuck = ((st.st_size, int(st.st_mtime)), time.time())
+                            except OSError:
+                                pass
+                else:
+                    self.last_stuck = None
+                    self.log(f"[巡检] 正常 · 会话 {fsid} · 最近一次更新在 {human_dur(age)}前")
+            elif not sid:
+                self.log("[巡检] 这个目录下找不到 Claude 会话文件，请确认目录填对了")
+            self._sleep_stoppable(interval)
+        self.log("[停止] 盯会话已停止", "warn")
+
+
+# ---------------- 监控项编辑对话框 ----------------
+
+class MonitorDialog(tk.Toplevel):
+    """新增/编辑监控项；引擎与模式联动：codex 强制托管，claude 盯会话时可选指定会话"""
+
+    def __init__(self, parent, cfg, on_save, is_new=False):
+        super().__init__(parent)
+        self.title("添加监控项" if is_new else "编辑监控项")
+        self.configure(bg=C["card"])
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self.on_save = on_save
+        self.cfg_in = dict(cfg)
+        self._session_ids = []
+        self._session_key = None
+        self.s = getattr(parent, "s", 1.0)
+        self.font_ui = getattr(parent, "font_ui", ("Segoe UI", 9))
+
+        self.v_name = tk.StringVar(value=cfg.get("name", ""))
+        self.v_engine = tk.StringVar(value=cfg.get("engine", "claude"))
+        self.v_mode = tk.StringVar(value=cfg.get("mode", "managed"))
+        self.v_dir = tk.StringVar(value=cfg.get("proj_dir", ""))
+        self.v_session = tk.StringVar()
+        self.v_interval = tk.StringVar(value=str(cfg.get("interval", 60)))
+        self.v_maxretry = tk.StringVar(value=str(cfg.get("max_retry", 30)))
+        self.v_cooldown = tk.StringVar(value=str(cfg.get("cooldown", 300)))
+        self.v_backoff = tk.StringVar(value=str(cfg.get("backoff", 60)))
+        self.v_backoff_max = tk.StringVar(value=str(cfg.get("backoff_max", 300)))
+        self.v_stale = tk.StringVar(value=str(cfg.get("stale", 120)))
+        self.v_skip = tk.BooleanVar(value=cfg.get("skip_perm", True))
+
+        pad = self.px(20)
+        body = tk.Frame(self, bg=C["card"], padx=pad, pady=pad)
+        body.pack(fill="both", expand=True)
+        self.body = body
+        body.grid_columnconfigure(1, weight=1)
+
+        r = 0
+        r = self._row_label("名称", r)
+        self.ent_name = self._entry(body, self.v_name, width=44)
+        self.ent_name.grid(row=r, column=1, columnspan=2, sticky="we", pady=self.px(6))
+
+        r += 1
+        r = self._row_label("引擎", r)
+        ef = tk.Frame(body, bg=C["card"])
+        ef.grid(row=r, column=1, columnspan=2, sticky="w", pady=self.px(6))
+        for val, txt in (("claude", "Claude Code"), ("codex", "Codex")):
+            ttk.Radiobutton(ef, text=txt, value=val, variable=self.v_engine,
+                            style="Card.TRadiobutton", command=self._sync).pack(side="left", padx=(0, self.px(16)))
+        self.lbl_cli = tk.Label(ef, text="", bg=C["card"], fg=C["muted"], font=(self.font_ui[0], 8))
+        self.lbl_cli.pack(side="left", padx=(self.px(6), 0))
+
+        r += 1
+        r = self._row_label("模式", r)
+        mf = tk.Frame(body, bg=C["card"])
+        mf.grid(row=r, column=1, columnspan=2, sticky="w", pady=self.px(6))
+        self.rb_managed = ttk.Radiobutton(mf, text="托管新任务", value="managed",
+                                          variable=self.v_mode, style="Card.TRadiobutton", command=self._sync)
+        self.rb_managed.pack(side="left", padx=(0, self.px(16)))
+        self.rb_watch = ttk.Radiobutton(mf, text="盯会话", value="watch",
+                                        variable=self.v_mode, style="Card.TRadiobutton", command=self._sync)
+        self.rb_watch.pack(side="left")
+
+        r += 1
+        r = self._row_label("项目目录", r)
+        df = tk.Frame(body, bg=C["card"])
+        df.grid(row=r, column=1, columnspan=2, sticky="we", pady=self.px(6))
+        df.grid_columnconfigure(0, weight=1)
+        self.ent_dir = self._entry(df, self.v_dir, width=38)
+        self.ent_dir.grid(row=0, column=0, sticky="we")
+        self.ent_dir.bind("<FocusOut>", lambda _e: self._refresh_sessions())
+        self._btn(df, "浏览…", self._browse, kind="soft").grid(row=0, column=1, padx=(self.px(6), 0))
+        self._btn(df, "刷新会话", self._refresh_sessions, kind="ghost").grid(row=0, column=2, padx=(self.px(4), 0))
+
+        r += 1
+        r = self._row_label("目标会话", r)
+        # postcommand：每次展开下拉时自动重读最新会话列表（含手动输入目录的场景）
+        self.cb_session = ttk.Combobox(body, textvariable=self.v_session, state="readonly",
+                                       width=42, style="WD.TCombobox", postcommand=self._refresh_sessions)
+        self.cb_session.grid(row=r, column=1, columnspan=2, sticky="we", pady=self.px(6))
+
+        r += 1
+        r = self._row_label("任务描述", r, top=True)
+        self.txt_task = tk.Text(body, height=3, width=44, wrap="word", font=self.font_ui,
+                                bg="white", fg=C["text"], relief="flat", bd=0,
+                                highlightthickness=1, highlightbackground=C["border"],
+                                highlightcolor=C["accent"], padx=self.px(8), pady=self.px(6),
+                                insertbackground=C["text"])
+        self.txt_task.grid(row=r, column=1, columnspan=2, sticky="we", pady=self.px(6))
+        if cfg.get("task"):
+            self.txt_task.insert("1.0", cfg["task"])
+
+        r += 1
+        r = self._row_label("运行参数", r)
+        pf = tk.Frame(body, bg=C["card"])
+        pf.grid(row=r, column=1, columnspan=2, sticky="w", pady=self.px(6))
+        self._spin(pf, "巡检间隔(秒)", self.v_interval, 10, 3600)
+        self._spin(pf, "最大重试", self.v_maxretry, 1, 200)
+        self._spin(pf, "重复触发冷却(秒)", self.v_cooldown, 30, 3600)
+
+        r += 1
+        r = self._row_label("等待与静默", r)
+        bf = tk.Frame(body, bg=C["card"])
+        bf.grid(row=r, column=1, columnspan=2, sticky="w", pady=self.px(6))
+        self._spin(bf, "首次等待(秒)", self.v_backoff, 10, 3600)
+        self._spin(bf, "等待上限(秒)", self.v_backoff_max, 10, 7200)
+        self._spin(bf, "接管静默(秒)", self.v_stale, 0, 3600)
+
+        r += 1
+        r = self._row_label("权限", r)
+        cf = tk.Frame(body, bg=C["card"])
+        cf.grid(row=r, column=1, columnspan=2, sticky="w", pady=(self.px(6), 0))
+        ttk.Checkbutton(cf, text="跳过权限确认（无人值守必需）", variable=self.v_skip,
+                        style="Card.TCheckbutton").pack(anchor="w")
+        tk.Label(cf, text="开启后 CLI 会自动执行文件修改与命令，请确认信任该项目",
+                 bg=C["card"], fg=C["muted"], font=(self.font_ui[0], 8)).pack(anchor="w")
+
+        r += 1
+        tk.Frame(body, bg=C["line"], height=1).grid(row=r, column=0, columnspan=3, sticky="we",
+                                                   pady=(self.px(14), self.px(10)))
+
+        r += 1
+        bf = tk.Frame(body, bg=C["card"])
+        bf.grid(row=r, column=0, columnspan=3, sticky="we")
+        tk.Label(bf, text="", bg=C["card"]).pack(side="left")
+        self._btn(bf, "保存", self._save, kind="primary", width=8).pack(side="right")
+        self._btn(bf, "取消", self.destroy, kind="ghost", width=6).pack(side="right", padx=(0, self.px(8)))
+
+        r += 1
+        self.lbl_session_info = tk.Label(body, text="", bg=C["card"], fg=C["muted"],
+                                         font=(self.font_ui[0], 8), anchor="w", justify="left")
+        self.lbl_session_info.grid(row=r, column=0, columnspan=3, sticky="we", pady=(self.px(10), 0))
+
+        self._sync()
+        self._refresh_sessions()
+        self.update_idletasks()
+        self._center(parent)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    # ---- 小工具 ----
+    def px(self, n):
+        return max(1, int(round(n * self.s)))
+
+    def _row_label(self, text, r, top=False):
+        tk.Label(self.body, text=text, bg=C["card"], fg=C["sub"], font=self.font_ui,
+                 anchor="w").grid(row=r, column=0, sticky="nw" if top else "w",
+                                  padx=(0, self.px(14)),
+                                  pady=(self.px(14) if top else self.px(10)))
+        return r
+
+    def _entry(self, parent, var, width=40):
+        return tk.Entry(parent, textvariable=var, width=width, font=self.font_ui,
+                        bg="white", fg=C["text"], relief="flat", bd=0,
+                        highlightthickness=1, highlightbackground=C["border"],
+                        highlightcolor=C["accent"], insertbackground=C["text"])
+
+    def _spin(self, parent, label, var, lo, hi):
+        box = tk.Frame(parent, bg=C["card"])
+        box.pack(side="left", padx=(0, self.px(14)))
+        tk.Label(box, text=label, bg=C["card"], fg=C["sub"],
+                 font=(self.font_ui[0], 8)).pack(side="left", padx=(0, self.px(4)))
+        ttk.Spinbox(box, from_=lo, to=hi, textvariable=var, width=6,
+                    style="WD.TSpinbox").pack(side="left")
+
+    def _btn(self, parent, text, cmd, kind="soft", width=None):
+        style = {
+            "primary": (C["accent"], "white", C["accent_dark"]),
+            "soft": (C["chip"], C["text"], C["chip_hover"]),
+            "ghost": (C["card"], C["sub"], C["chip"]),
+        }[kind]
+        b = tk.Button(parent, text=text, command=cmd, font=(self.font_ui[0], 9),
+                      bg=style[0], fg=style[1], activebackground=style[2], activeforeground=style[1],
+                      relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                      padx=self.px(10), pady=self.px(4))
+        if width:
+            b.config(width=width)
+        b.bind("<Enter>", lambda _e, w=b, c=style[2]: w.config(bg=c))
+        b.bind("<Leave>", lambda _e, w=b, c=style[0]: w.config(bg=c))
+        return b
+
+    def _center(self, parent):
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+            self.geometry(f"+{px + (pw - w) // 2}+{py + max(20, (ph - h) // 3)}")
+        except tk.TclError:
+            pass
+
+    # ---- 逻辑 ----
+    def _browse(self):
+        d = filedialog.askdirectory(title="选择项目目录", parent=self)
+        if d:
+            self.v_dir.set(os.path.normpath(d))
+            self._refresh_sessions()
+
+    def _dir_key(self):
+        d = self.v_dir.get().strip()
+        return os.path.normcase(os.path.abspath(d)) if d else ""
+
+    def _refresh_sessions(self):
+        if not hasattr(self, "cb_session"):
+            return
+        key = self._dir_key()
+        self._session_key = key
+        # 记住当前选中的会话，刷新后尽量保持原选择
+        prev_idx = self.cb_session.current()
+        prev_sid = self._session_ids[prev_idx] if 0 <= prev_idx < len(self._session_ids) else ""
+        vals = ["最新会话（自动）"]
+        self._session_ids = [""]
+        info = ""
+        proj = self.v_dir.get().strip()
+        if not proj:
+            info = "填写项目目录后自动加载会话列表"
+        elif not os.path.isdir(proj):
+            info = "项目目录不存在，无法读取会话"
+        else:
+            try:
+                sessions = list_claude_sessions(proj)
+            except OSError as e:
+                sessions = []
+                info = f"读取会话失败: {e}"
+            for sid, mt, kb in sessions:
+                vals.append(f"{sid[:8]}…  {mt}  {kb}KB")
+                self._session_ids.append(sid)
+            if sessions:
+                info = f"已加载 {len(sessions)} 个会话（展开下拉框时自动刷新）"
+            elif not info:
+                info = "该项目暂无 Claude 会话（.claude/projects 下无记录）"
+        # 已保存但不在最近列表里的会话：补一条占位项，避免静默丢失锁定
+        want_sid = prev_sid or self.cfg_in.get("session_id", "")
+        if want_sid and want_sid not in self._session_ids:
+            vals.append(f"{want_sid[:8]}…  （已保存 · 不在最近 30 条中）")
+            self._session_ids.append(want_sid)
+        self.cb_session.config(values=vals)
+        if want_sid and want_sid in self._session_ids:
+            self.v_session.set(vals[self._session_ids.index(want_sid)])
+        else:
+            self.v_session.set(vals[0])
+        self.lbl_session_info.config(text=info)
+
+    def _sync(self):
+        """联动逻辑：codex 强制托管；watch 模式禁用任务输入、启用会话选择"""
+        engine = self.v_engine.get()
+        if engine == "codex":
+            self.v_mode.set("managed")          # 选 codex 自动默认托管
+            self.rb_watch.config(state="disabled")
+        else:
+            self.rb_watch.config(state="normal")
+        watch = self.v_mode.get() == "watch"
+        if watch:
+            self.txt_task.config(state="disabled", bg="#f5f7fa")
+        else:
+            self.txt_task.config(state="normal", bg="white")
+        self.cb_session.config(state="readonly" if watch else "disabled")
+        # 切到盯会话时，若目录变了则自动重载会话列表
+        if watch and engine == "claude" and self._dir_key() != self._session_key:
+            self._refresh_sessions()
+        self._update_cli_hint()
+
+    def _update_cli_hint(self):
+        engine = self.v_engine.get()
+        path = find_cli(engine)
+        if path:
+            self.lbl_cli.config(text="✓ 已找到命令", fg=C["green"])
+        else:
+            self.lbl_cli.config(text="✕ 未找到命令", fg=C["red"])
+
+    def _save(self):
+        proj = self.v_dir.get().strip()
+        if not proj or not os.path.isdir(proj):
+            messagebox.showerror("错误", "请填写有效的项目目录", parent=self)
+            return
+        task = self.txt_task.get("1.0", "end").strip()
+        if self.v_mode.get() == "managed" and not task:
+            messagebox.showerror("错误", "托管模式需要填写任务描述", parent=self)
+            return
+        try:
+            interval = int(self.v_interval.get())
+            max_retry = int(self.v_maxretry.get())
+            cooldown = int(self.v_cooldown.get())
+            backoff = int(self.v_backoff.get())
+            backoff_max = int(self.v_backoff_max.get())
+            stale = int(self.v_stale.get())
+            assert 10 <= interval <= 3600 and 1 <= max_retry <= 200 and 30 <= cooldown <= 3600
+            assert 10 <= backoff <= 3600 and backoff <= backoff_max <= 7200
+            assert 0 <= stale <= 3600
+        except (ValueError, AssertionError):
+            messagebox.showerror("错误", "间隔 10~3600 秒，重试 1~200 次，冷却 30~3600 秒；\n"
+                                     "首次等待 10~3600 秒，且不能大于等待上限（10~7200 秒）；\n"
+                                     "接管静默 0~3600 秒（0=报错立即接管）",
+                                 parent=self)
+            return
+        if not find_cli(self.v_engine.get()):
+            if not messagebox.askyesno("提示", f"未在 PATH 中找到 {self.v_engine.get()} 命令，仍要保存吗？",
+                                       parent=self):
+                return
+        idx = self.cb_session.current()
+        session_id = self._session_ids[idx] if 0 <= idx < len(self._session_ids) else ""
+        cfg = default_monitor(
+            id=self.cfg_in.get("id") or uuid.uuid4().hex[:8],
+            name=self.v_name.get().strip(),
+            engine=self.v_engine.get(),
+            mode=self.v_mode.get(),
+            proj_dir=proj,
+            task=task,
+            session_id=session_id if self.v_mode.get() == "watch" else "",
+            interval=interval,
+            max_retry=max_retry,
+            cooldown=cooldown,
+            backoff=backoff,
+            backoff_max=backoff_max,
+            stale=stale,
+            skip_perm=self.v_skip.get(),
+        )
+        if not cfg["name"]:
+            base = os.path.basename(proj.rstrip("\\/")) or proj
+            cfg["name"] = f"{base}·{cfg['engine']}·{'托管' if cfg['mode'] == 'managed' else '盯会话'}"
+        self.on_save(cfg)
+        self.destroy()
+
+
+# ---------------- 事件气泡 ----------------
+
+class Toast(tk.Toplevel):
+    """右下角轻量提示，无第三方依赖，点击可聚焦主窗口"""
+
+    def __init__(self, master, title, msg, level="info", index=0):
+        super().__init__(master)
+        self.withdraw()
+        self.overrideredirect(True)
+        try:
+            self.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        self.master_app = master
+        s = getattr(master, "s", 1.0)
+        bg, accent = {
+            "ok": ("#eaf7ef", C["green"]),
+            "warn": ("#fdf4e5", C["orange"]),
+            "error": ("#fdecea", C["red"]),
+            "info": ("#eef3ff", C["accent"]),
+        }.get(level, ("#eef3ff", C["accent"]))
+        w = int(380 * s)
+        outer = tk.Frame(self, bg=accent)
+        outer.pack(fill="both", expand=True)
+        inner = tk.Frame(outer, bg=bg)
+        inner.pack(fill="both", expand=True, padx=(max(1, int(4 * s)), 0))
+        box = tk.Frame(inner, bg=bg)
+        box.pack(fill="both", expand=True, padx=int(12 * s), pady=int(9 * s))
+        tk.Label(box, text=title, bg=bg, fg=C["text"], font=("Segoe UI", 9, "bold"),
+                 anchor="w").pack(fill="x")
+        tk.Label(box, text=msg, bg=bg, fg=C["sub"], font=("Segoe UI", 8), anchor="w",
+                 justify="left", wraplength=w - int(46 * s)).pack(fill="x", pady=(int(3 * s), 0))
+        self.update_idletasks()
+        h = self.winfo_reqheight()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = sw - w - int(18 * s)
+        y = sh - int(64 * s) - h - index * (h + int(8 * s))
+        self.geometry(f"{w}x{h}+{x}+{max(int(8 * s), y)}")
+        for widget in (self, outer, inner, box):
+            widget.bind("<Button-1>", self._click)
+        self.deiconify()
+        self.after(10000, self._fade)      # 停留 10 秒再淡出，留足阅读时间
+
+    def _click(self, _e=None):
+        try:
+            self.master_app.activate()
+        except Exception:
+            pass
+        self.destroy()
+
+    def _fade(self, alpha=1.0):
+        if not self.winfo_exists():
+            return
+        alpha -= 0.12
+        if alpha <= 0:
+            self.destroy()
+            return
+        try:
+            self.attributes("-alpha", alpha)
+        except tk.TclError:
+            self.destroy()
+            return
+        self.after(28, lambda: self._fade(alpha))
+
+
+# ---------------- 主界面 ----------------
+
+class App(tk.Tk):
+    LOG_MAX = 4000
+    COLS = (
+        ("status", "状态", 124, "center"),
+        ("name", "名称", 168, "w"),
+        ("engine", "引擎", 72, "center"),
+        ("mode", "模式", 72, "center"),
+        ("proj", "项目目录", 210, "w"),
+        ("session", "目标会话", 88, "center"),
+        ("polls", "巡检", 54, "center"),
+        ("resumes", "续跑", 54, "center"),
+        ("rate", "限速", 54, "center"),
+        ("elapsed", "运行时长", 80, "center"),
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.s = 1.0
+        try:
+            dpi = float(self.winfo_fpixels("1i"))
+            self.s = max(1.0, min(2.0, round(dpi / 96.0 * 4) / 4))
+            self.tk.call("tk", "scaling", dpi / 72.0)
+        except Exception:
+            pass
+        self.font_ui = ("Segoe UI", 9)
+        fams = set(tkfont.families(self))
+        self.mono = next((f for f in ("Cascadia Mono", "Consolas", "JetBrains Mono", "Courier New")
+                          if f in fams), "Consolas")
+
+        self.title(f"看门狗 v{VERSION}")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(self.px(1120), int(sw * 0.94))
+        h = min(self.px(800), int(sh * 0.9))
+        self.geometry(f"{w}x{h}+{(sw - w)//2}+{max(0, (sh - h)//3)}")
+        self.minsize(self.px(980), self.px(680))
+        self.configure(bg=C["bg"])
+        self._apply_window_icon()
+
+        self.monitors = {}     # id -> {"cfg":..., "wd":..., "worker":..., "start_ts":...}
+        self.log_q = []
+        self.log_lock = threading.Lock()
+        self.log_buf = []      # (line, level, mid)
+        self.toast_q = []
+        self._toasts = []
+        self._row_cache = {}
+        self._sort = ("name", False)
+        self._filter_mid = ""
+        self._render_job = None
+        self._settings = {"auto_restore": False, "notify": True}
+        self._last_running = []
+
+        self._init_vars()
+        self._setup_style()
+        self._build_ui()
+        self._load_config()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(200, self._pump_log)
+        self.after(500, self._tick)
+        self.after(400, self._maybe_auto_restore)
+
+    # ---- 基础 ----
+    def px(self, n):
+        return max(1, int(round(n * self.s)))
+
+    def _init_vars(self):
+        self.var_autoscroll = tk.BooleanVar(value=True)
+        self.var_show_raw = tk.BooleanVar(value=False)
+        self.var_err_only = tk.BooleanVar(value=False)
+        self.var_notify = tk.BooleanVar(value=True)
+        self.var_autorestore = tk.BooleanVar(value=False)
+        self.v_search = tk.StringVar()
+        self.v_filter = tk.StringVar(value="全部监控")
+
+    def _setup_style(self):
+        st = ttk.Style(self)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        st.configure(".", background=C["bg"], foreground=C["text"], font=self.font_ui)
+        st.configure("Card.TFrame", background=C["card"])
+        st.configure("Bg.TFrame", background=C["bg"])
+        st.configure("Bg.TLabel", background=C["bg"], foreground=C["sub"], font=(self.font_ui[0], 8))
+        st.configure("Card.TLabel", background=C["card"], foreground=C["text"], font=self.font_ui)
+        st.configure("Card.TCheckbutton", background=C["card"], foreground=C["sub"], font=(self.font_ui[0], 8))
+        st.map("Card.TCheckbutton", background=[("active", C["card"])])
+        st.configure("Card.TRadiobutton", background=C["card"], foreground=C["text"], font=self.font_ui)
+        st.map("Card.TRadiobutton", background=[("active", C["card"])])
+        st.configure("Bg.TCheckbutton", background=C["bg"], foreground=C["sub"], font=(self.font_ui[0], 8))
+        st.map("Bg.TCheckbutton", background=[("active", C["bg"])])
+        st.configure("WD.TEntry", fieldbackground="white", foreground=C["text"],
+                     bordercolor=C["border"], lightcolor=C["border"], darkcolor=C["border"],
+                     insertcolor=C["text"], padding=self.px(6))
+        st.map("WD.TEntry", bordercolor=[("focus", C["accent"])],
+               lightcolor=[("focus", C["accent"])], darkcolor=[("focus", C["accent"])])
+        st.configure("WD.TCombobox", fieldbackground="white", background=C["chip"],
+                     foreground=C["text"], bordercolor=C["border"], lightcolor=C["border"],
+                     darkcolor=C["border"], arrowcolor=C["sub"], padding=self.px(4))
+        st.map("WD.TCombobox", fieldbackground=[("readonly", "white")],
+               bordercolor=[("focus", C["accent"])], lightcolor=[("focus", C["accent"])],
+               darkcolor=[("focus", C["accent"])])
+        st.configure("WD.TSpinbox", fieldbackground="white", background=C["chip"],
+                     foreground=C["text"], bordercolor=C["border"], lightcolor=C["border"],
+                     darkcolor=C["border"], arrowcolor=C["sub"], padding=self.px(4))
+        st.configure("WD.Treeview", background=C["card"], fieldbackground=C["card"],
+                     foreground=C["text"], rowheight=self.px(26), borderwidth=0,
+                     font=self.font_ui)
+        st.map("WD.Treeview", background=[("selected", C["sel"])],
+               foreground=[("selected", C["text"])])
+        st.configure("WD.Treeview.Heading", background=C["chip"], foreground=C["sub"],
+                     relief="flat", font=(self.font_ui[0], 9, "bold"), padding=(self.px(8), self.px(6)))
+        st.map("WD.Treeview.Heading", background=[("active", C["chip_hover"])])
+        st.configure("WD.Vertical.TScrollbar", gripcount=0, background=C["chip"],
+                     darkcolor=C["chip"], lightcolor=C["chip"], troughcolor=C["card"],
+                     bordercolor=C["card"], arrowcolor=C["muted"], width=self.px(10))
+        st.map("WD.Vertical.TScrollbar", background=[("active", C["chip_hover"])])
+        try:
+            self.option_add("*TCombobox*Listbox.font", self.font_ui)
+            self.option_add("*TCombobox*Listbox.background", "white")
+            self.option_add("*TCombobox*Listbox.foreground", C["text"])
+            self.option_add("*TCombobox*Listbox.selectBackground", C["sel"])
+            self.option_add("*TCombobox*Listbox.selectForeground", C["text"])
+        except tk.TclError:
+            pass
+
+    def _card(self, parent):
+        return tk.Frame(parent, bg=C["card"], highlightbackground=C["border"],
+                        highlightthickness=1, bd=0)
+
+    def _btn(self, parent, text, cmd, kind="ghost", width=None, bold=False):
+        style = {
+            "primary": (C["accent"], "white", C["accent_dark"], "white"),
+            "green": (C["green"], "white", C["green_dark"], "white"),
+            "red": (C["red"], "white", C["red_dark"], "white"),
+            "soft": (C["chip"], C["text"], C["chip_hover"], C["text"]),
+            "ghost": (C["card"], C["sub"], C["chip"], C["text"]),
+            "danger": (C["card"], C["red"], "#fdecea", C["red_dark"]),
+        }[kind]
+        b = tk.Button(parent, text=text, command=cmd,
+                      font=(self.font_ui[0], 9, "bold" if bold or kind in ("primary", "green", "red") else "normal"),
+                      bg=style[0], fg=style[1], activebackground=style[2], activeforeground=style[3],
+                      disabledforeground="#aeb6c2", relief="flat", bd=0, highlightthickness=0,
+                      cursor="hand2", padx=self.px(12), pady=self.px(5))
+        if width:
+            b.config(width=width)
+        b._base_bg, b._hover_bg = style[0], style[2]
+        b.bind("<Enter>", lambda _e, w=b: w.config(bg=w._hover_bg) if w["state"] != "disabled" else None)
+        b.bind("<Leave>", lambda _e, w=b: w.config(bg=w._base_bg) if w["state"] != "disabled" else None)
+        return b
+
+    @staticmethod
+    def _enable(btn, ok):
+        if getattr(btn, "_enabled", None) == ok:
+            return
+        btn._enabled = ok
+        btn.config(state="normal" if ok else "disabled",
+                   cursor="hand2" if ok else "arrow",
+                   bg=btn._base_bg if ok else "#f4f6f9")
+
+    def _chk(self, parent, text, var, cmd=None, bg=None):
+        bg = bg or C["card"]
+        return tk.Checkbutton(parent, text=text, variable=var, command=cmd,
+                              bg=bg, fg=C["sub"], activebackground=bg, activeforeground=C["text"],
+                              selectcolor="white", font=(self.font_ui[0], 8),
+                              bd=0, highlightthickness=0, cursor="hand2", padx=0, pady=0)
+
+    # ---- UI ----
+    def _apply_window_icon(self):
+        """标题栏与任务栏图标：优先多尺寸 .ico，失败时退回 PNG。"""
+        if os.path.exists(ICON_PATH):
+            try:
+                self.iconbitmap(ICON_PATH)
+                return
+            except tk.TclError:
+                pass
+        ph = load_icon_photo(self.px(32))
+        if ph is not None:
+            self._win_icon = ph
+            try:
+                self.iconphoto(True, ph)
+            except tk.TclError:
+                pass
+
+    def _build_ui(self):
+        # 顶栏
+        head = self._card(self)
+        head.pack(fill="x", padx=self.px(14), pady=(self.px(12), self.px(8)))
+        hrow = tk.Frame(head, bg=C["card"])
+        hrow.pack(fill="x", padx=self.px(16), pady=self.px(12))
+        self._logo_img = load_icon_photo(self.px(46))
+        if self._logo_img is not None:
+            logo = tk.Label(hrow, image=self._logo_img, bg=C["card"], bd=0, padx=0, pady=0)
+        else:
+            logo = tk.Label(hrow, text="W", bg=C["accent"], fg="white",
+                            font=(self.font_ui[0], 15, "bold"), width=2, pady=self.px(2))
+        logo.pack(side="left", padx=(0, self.px(12)))
+        tbox = tk.Frame(hrow, bg=C["card"])
+        tbox.pack(side="left")
+        tk.Label(tbox, text="看门狗", bg=C["card"], fg=C["text"],
+                 font=(self.font_ui[0], 17, "bold")).pack(anchor="w")
+        sub = tk.Frame(tbox, bg=C["card"])
+        sub.pack(anchor="w", pady=(self.px(3), 0))
+        tk.Label(sub, text=f"v{VERSION}", bg=C["chip"], fg=C["sub"],
+                 font=(self.font_ui[0], 7, "bold"), padx=self.px(5)).pack(side="left", padx=(0, self.px(8)))
+        tk.Label(sub, text="Claude Code / Codex · 多监控并行 · 限速自动续跑", bg=C["card"],
+                 fg=C["muted"], font=(self.font_ui[0], 9)).pack(side="left")
+        self.badge = tk.Label(hrow, text="● 空闲", bg="#9aa4b2", fg="white",
+                              font=(self.font_ui[0], 9, "bold"), padx=self.px(14), pady=self.px(6))
+        self.badge.pack(side="right")
+
+        # 工具栏
+        bar = self._card(self)
+        bar.pack(fill="x", padx=self.px(14), pady=(0, self.px(8)))
+        row = tk.Frame(bar, bg=C["card"])
+        row.pack(fill="x", padx=self.px(10), pady=self.px(8))
+        self.btn_add = self._btn(row, "＋ 添加监控", self._add, "primary")
+        self.btn_add.pack(side="left", padx=(0, self.px(6)))
+        self.btn_edit = self._btn(row, "编辑", self._edit, "ghost")
+        self.btn_edit.pack(side="left", padx=self.px(2))
+        self.btn_dup = self._btn(row, "复制", self._duplicate, "ghost")
+        self.btn_dup.pack(side="left", padx=self.px(2))
+        self.btn_del = self._btn(row, "删除", self._delete, "danger")
+        self.btn_del.pack(side="left", padx=self.px(2))
+        self._sep(row)
+        self.btn_start = self._btn(row, "▶ 启动", self._start_sel, "green")
+        self.btn_start.pack(side="left", padx=self.px(2))
+        self.btn_stop = self._btn(row, "■ 停止", self._stop_sel, "red")
+        self.btn_stop.pack(side="left", padx=self.px(2))
+        self._sep(row)
+        self._btn(row, "全部启动", self._start_all, "soft").pack(side="left", padx=self.px(2))
+        self._btn(row, "全部停止", self._stop_all, "soft").pack(side="left", padx=self.px(2))
+        self._btn(row, "打开日志目录", self._open_logs, "ghost").pack(side="right", padx=(self.px(4), 0))
+
+        # 主体：上下可拖拽
+        body = tk.Frame(self, bg=C["bg"])
+        body.pack(fill="both", expand=True, padx=self.px(14))
+        self.paned = tk.PanedWindow(body, orient="vertical", bg=C["bg"], bd=0,
+                                    sashwidth=self.px(9), sashrelief="flat",
+                                    sashpad=0, showhandle=False, opaqueresize=True)
+        self.paned.pack(fill="both", expand=True)
+
+        # 监控列表
+        lc = self._card(self.paned)
+        self.list_card = lc
+        self.paned.add(lc, minsize=self.px(150), height=self.px(200), stretch="never")
+        lhead = tk.Frame(lc, bg=C["card"])
+        lhead.pack(fill="x", padx=self.px(14), pady=(self.px(10), self.px(4)))
+        tk.Label(lhead, text="监控列表", bg=C["card"], fg=C["text"],
+                 font=(self.font_ui[0], 11, "bold")).pack(side="left")
+        tk.Label(lhead, text="双击编辑 · 右键更多操作 · 点表头排序", bg=C["card"],
+                 fg=C["muted"], font=(self.font_ui[0], 8)).pack(side="left", padx=self.px(10))
+        self.lbl_count = tk.Label(lhead, text="", bg=C["card"], fg=C["sub"],
+                                  font=(self.font_ui[0], 8))
+        self.lbl_count.pack(side="right")
+
+        tw = tk.Frame(lc, bg=C["card"])
+        tw.pack(fill="both", expand=True, padx=self.px(12), pady=(0, self.px(12)))
+        cols = [c[0] for c in self.COLS]
+        self.tree = ttk.Treeview(tw, columns=cols, show="headings", height=6,
+                                 selectmode="extended", style="WD.Treeview")
+        for key, head_text, width, anchor in self.COLS:
+            self.tree.heading(key, text=head_text, command=lambda c=key: self._sort_by(c))
+            self.tree.column(key, width=self.px(width), minwidth=self.px(50),
+                             anchor=anchor, stretch=(key == "proj"))
+        self.tree.tag_configure("even", background="#ffffff")
+        self.tree.tag_configure("odd", background="#fafbfd")
+        self.tree.tag_configure("running", foreground=C["green"])
+        self.tree.tag_configure("stopped", foreground="#98a1ad")
+        self.tree.tag_configure("warn", foreground=C["orange"])
+        self.tree.tag_configure("error", foreground=C["red"])
+        sb = ttk.Scrollbar(tw, orient="vertical", command=self.tree.yview,
+                           style="WD.Vertical.TScrollbar")
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        self.empty_lbl = tk.Label(tw, text="还没有监控项，点击「＋ 添加监控」开始",
+                                  bg=C["card"], fg=C["muted"], font=(self.font_ui[0], 10))
+
+        self.tree.bind("<Double-1>", lambda _e: self._edit())
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_actions())
+        self.tree.bind("<Button-3>", self._popup_menu)
+        self.tree.bind("<Delete>", lambda _e: self._delete())
+        self.tree.bind("<F2>", lambda _e: self._edit())
+        self.tree.bind("<Return>", lambda _e: self._start_sel())
+
+        # 日志
+        lg = self._card(self.paned)
+        self.paned.add(lg, minsize=self.px(150), stretch="always")
+        lhead2 = tk.Frame(lg, bg=C["card"])
+        lhead2.pack(fill="x", padx=self.px(14), pady=(self.px(10), self.px(2)))
+        tk.Label(lhead2, text="运行日志", bg=C["card"], fg=C["text"],
+                 font=(self.font_ui[0], 11, "bold")).pack(side="left")
+        tk.Label(lhead2, text="原始输出默认折叠", bg=C["card"], fg=C["muted"],
+                 font=(self.font_ui[0], 8)).pack(side="left", padx=self.px(8))
+        self._btn(lhead2, "清空", self._clear_log, "ghost").pack(side="right")
+        self._btn(lhead2, "复制", self._copy_log, "ghost").pack(side="right", padx=(0, self.px(4)))
+
+        lbar = tk.Frame(lg, bg=C["card"])
+        lbar.pack(fill="x", padx=self.px(14), pady=(self.px(4), self.px(6)))
+        tk.Label(lbar, text="监控项", bg=C["card"], fg=C["sub"],
+                 font=(self.font_ui[0], 8)).pack(side="left", padx=(0, self.px(5)))
+        self.cb_filter = ttk.Combobox(lbar, textvariable=self.v_filter, state="readonly",
+                                      width=15, style="WD.TCombobox")
+        self.cb_filter.pack(side="left")
+        self.cb_filter.bind("<<ComboboxSelected>>", lambda _e: self._on_filter_change())
+        tk.Label(lbar, text="搜索", bg=C["card"], fg=C["sub"],
+                 font=(self.font_ui[0], 8)).pack(side="left", padx=(self.px(12), self.px(5)))
+        self.ent_search = tk.Entry(lbar, textvariable=self.v_search, width=16, font=(self.font_ui[0], 9),
+                                   bg="white", fg=C["text"], relief="flat", bd=0,
+                                   highlightthickness=1, highlightbackground=C["border"],
+                                   highlightcolor=C["accent"], insertbackground=C["text"])
+        self.ent_search.pack(side="left")
+        self._chk(lbar, "只看异常", self.var_err_only, self._render_log).pack(side="left", padx=(self.px(12), 0))
+        self._chk(lbar, "原始输出", self.var_show_raw, self._render_log).pack(side="left", padx=(self.px(8), 0))
+        self._chk(lbar, "自动滚动", self.var_autoscroll).pack(side="left", padx=(self.px(8), 0))
+
+        tw2 = tk.Frame(lg, bg=C["card"])
+        tw2.pack(fill="both", expand=True, padx=self.px(12), pady=(0, self.px(12)))
+        self.txt = tk.Text(tw2, font=(self.mono, 9), state="disabled", wrap="word", height=10,
+                           bg="#fbfcfe", fg="#3a4353", relief="flat", bd=0,
+                           highlightthickness=1, highlightbackground="#e4e9f0",
+                           padx=self.px(10), pady=self.px(8), insertbackground=C["text"],
+                           selectbackground="#cfe0ff", spacing1=self.px(1), spacing3=self.px(1))
+        tsb = ttk.Scrollbar(tw2, orient="vertical", command=self.txt.yview, style="WD.Vertical.TScrollbar")
+        self.txt.configure(yscrollcommand=tsb.set)
+        self.txt.pack(side="left", fill="both", expand=True)
+        tsb.pack(side="right", fill="y")
+        self.log_ph = tk.Label(tw2, text="暂无日志 · 启动监控后这里会实时输出",
+                               bg="#fbfcfe", fg=C["muted"], font=(self.font_ui[0], 9))
+        for tag, color in (("ok", "#0f7b45"), ("warn", "#b45309"), ("error", "#b42318"),
+                           ("info", "#3a4353"), ("detail", "#6b7686"),
+                           ("stream", "#8a94a3"), ("sys", "#2f6feb")):
+            self.txt.tag_configure(tag, foreground=color)
+        self.txt.tag_configure("ok", font=(self.mono, 9, "bold"))
+
+        # 状态栏
+        foot = tk.Frame(self, bg=C["bg"])
+        foot.pack(fill="x", padx=self.px(16), pady=(self.px(6), self.px(10)))
+        self.lbl_stats = tk.Label(foot, text="", bg=C["bg"], fg=C["sub"], font=(self.font_ui[0], 8))
+        self.lbl_stats.pack(side="left")
+        tk.Label(foot, text=f"v{VERSION} · config.json · logs/ · 单实例", bg=C["bg"],
+                 fg=C["muted"], font=(self.font_ui[0], 8)).pack(side="right")
+        self._chk(foot, "启动时恢复上次运行", self.var_autorestore, self._save_config,
+                  bg=C["bg"]).pack(side="right", padx=(0, self.px(14)))
+        self._chk(foot, "事件提醒", self.var_notify, self._save_config,
+                  bg=C["bg"]).pack(side="right", padx=(0, self.px(10)))
+
+        self.v_search.trace_add("write", lambda *_a: self._schedule_render())
+        self._update_headings()
+        self._update_placeholder()
+
+    def _sep(self, parent):
+        tk.Frame(parent, bg=C["border"], width=1).pack(side="left", fill="y",
+                                                      padx=self.px(8), pady=self.px(3))
+
+    # ---- 配置 ----
+    def _load_config(self):
+        try:
+            with open(CFG_PATH, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = {}
+        items = data.get("monitors")
+        if items is None and data.get("proj_dir"):
+            items = [data]  # 兼容 v2 单任务配置
+        keys = set(default_monitor())
+        for cfg in items or []:
+            m = default_monitor(**{k: v for k, v in cfg.items() if k in keys})
+            self.monitors[m["id"]] = {"cfg": m, "wd": None, "worker": None, "start_ts": None}
+        self._settings["auto_restore"] = bool(data.get("auto_restore", False))
+        self._settings["notify"] = bool(data.get("notify", True))
+        self._last_running = list(data.get("running_ids", []) or [])
+        self.var_autorestore.set(self._settings["auto_restore"])
+        self.var_notify.set(self._settings["notify"])
+        self._refresh_filters()
+        self._sync_rows()
+        self._update_actions()
+        self._update_stats()
+        self._auto_pane_height()
+        # 默认选中第一项，工具栏按钮即可直接使用
+        first = self.tree.get_children()[:1]
+        if first:
+            self.tree.selection_set(first)
+            self._update_actions()
+
+    def _save_config(self):
+        running = [mid for mid, it in self.monitors.items()
+                   if it["worker"] and it["worker"].is_alive()]
+        data = {
+            "monitors": [it["cfg"] for it in self.monitors.values()],
+            "auto_restore": bool(self.var_autorestore.get()) if hasattr(self, "var_autorestore") else False,
+            "notify": bool(self.var_notify.get()) if hasattr(self, "var_notify") else True,
+            "running_ids": running,
+        }
+        try:
+            with open(CFG_PATH, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    def _maybe_auto_restore(self):
+        if not self._settings.get("auto_restore") or not self._last_running:
+            return
+        started = 0
+        for mid in self._last_running:
+            if mid in self.monitors:
+                self._start_one(mid)
+                started += 1
+        if started:
+            self.log("", "系统", f"已按上次运行状态自动启动 {started} 个监控项", "ok")
+
+    # ---- 列表 ----
+    def _refresh_filters(self):
+        names = ["全部监控"] + [it["cfg"]["name"] for it in self.monitors.values()]
+        self._filter_ids = [""] + list(self.monitors.keys())
+        self.cb_filter.config(values=names)
+        if self.v_filter.get() not in names:
+            self.v_filter.set("全部监控")
+            self._filter_mid = ""
+
+    def _on_filter_change(self):
+        idx = self.cb_filter.current()
+        self._filter_mid = self._filter_ids[idx] if 0 <= idx < len(self._filter_ids) else ""
+        self._render_log()
+
+    def _sync_rows(self):
+        mids = list(self.monitors.keys())
+        current = list(self.tree.get_children())
+        for iid in current:
+            if iid not in self.monitors:
+                self.tree.delete(iid)
+                self._row_cache.pop(iid, None)
+        for mid in mids:
+            if mid not in self.tree.get_children():
+                it = self.monitors[mid]
+                vals = self._row_values(it)
+                tags = self._row_tags(it, 0)
+                self.tree.insert("", "end", iid=mid, values=vals, tags=tags)
+                self._row_cache[mid] = (vals, tags)
+        order = sorted(mids, key=self._sort_key, reverse=self._sort[1])
+        if list(self.tree.get_children()) != order:
+            for idx, mid in enumerate(order):
+                self.tree.move(mid, "", idx)
+        for idx, mid in enumerate(order):
+            it = self.monitors[mid]
+            vals = self._row_values(it)
+            tags = self._row_tags(it, idx)
+            if self._row_cache.get(mid) != (vals, tags):
+                self.tree.item(mid, values=vals, tags=tags)
+                self._row_cache[mid] = (vals, tags)
+        if mids:
+            self.empty_lbl.place_forget()
+        else:
+            self.empty_lbl.place(relx=0.5, rely=0.5, anchor="center")
+
+    def _auto_pane_height(self):
+        """按监控项数量调整列表区高度，把更多空间留给日志"""
+        n = len(self.monitors)
+        h = self.px(88) + max(1, min(n, 8)) * self.px(26)
+        h = max(self.px(150), min(self.px(300), h))
+        try:
+            self.paned.paneconfigure(self.list_card, height=h)
+        except tk.TclError:
+            pass
+
+    def _row_tags(self, it, idx):
+        running = bool(it["worker"] and it["worker"].is_alive())
+        tag = "running"
+        if not running:
+            tag = "stopped"
+        elif it["wd"] and it["wd"].phase and (it["wd"].phase.startswith("退避")
+                                              or it["wd"].phase.startswith("续跑")):
+            tag = "warn"
+        return (tag, "odd" if idx % 2 else "even")
+
+    def _row_values(self, it):
+        cfg = it["cfg"]
+        running = bool(it["worker"] and it["worker"].is_alive())
+        wd = it["wd"]
+        if running:
+            status = "● " + ((wd.phase if wd and wd.phase else "运行中"))
+        else:
+            status = "● 已停止"
+        st = wd.stats if wd else {"polls": 0, "resumes": 0, "rate_hits": 0}
+        el = fmt_elapsed(time.time() - it["start_ts"]) if running and it["start_ts"] else "—"
+        sess = "—"
+        if cfg["mode"] == "watch":
+            sess = (cfg["session_id"][:8] + "…") if cfg["session_id"] else "最新"
+        return (status, cfg["name"], cfg["engine"],
+                "托管" if cfg["mode"] == "managed" else "盯会话",
+                short_path(cfg["proj_dir"]), sess, st["polls"], st["resumes"], st["rate_hits"], el)
+
+    def _sort_key(self, mid):
+        it = self.monitors[mid]
+        cfg = it["cfg"]
+        running = bool(it["worker"] and it["worker"].is_alive())
+        k = self._sort[0]
+        if k == "status":
+            return (0 if running else 1, cfg["name"].lower())
+        if k == "name":
+            return cfg["name"].lower()
+        if k == "engine":
+            return (cfg["engine"], cfg["name"].lower())
+        if k == "mode":
+            return (cfg["mode"], cfg["name"].lower())
+        if k == "proj":
+            return cfg["proj_dir"].lower()
+        if k == "session":
+            return cfg.get("session_id", "")
+        if k in ("polls", "resumes", "rate"):
+            st = it["wd"].stats if it["wd"] else {}
+            return st.get({"polls": "polls", "resumes": "resumes", "rate": "rate_hits"}[k], 0)
+        if k == "elapsed":
+            return (time.time() - it["start_ts"]) if running and it["start_ts"] else 0
+        return cfg["name"].lower()
+
+    def _sort_by(self, col):
+        self._sort = (col, not self._sort[1]) if self._sort[0] == col else (col, False)
+        self._update_headings()
+        self._sync_rows()
+
+    def _update_headings(self):
+        for key, text, _w, _a in self.COLS:
+            arrow = ""
+            if self._sort[0] == key:
+                arrow = " ▲" if not self._sort[1] else " ▼"
+            self.tree.heading(key, text=text + arrow)
+
+    def _selected_ids(self):
+        return list(self.tree.selection())
+
+    def _update_actions(self):
+        sel = self._selected_ids()
+        has = bool(sel)
+        one = len(sel) == 1
+        any_running = any(self.monitors[i]["worker"] and self.monitors[i]["worker"].is_alive()
+                          for i in sel if i in self.monitors)
+        self._enable(self.btn_edit, one and not any_running)
+        self._enable(self.btn_dup, one)
+        self._enable(self.btn_del, has)
+        any_stopped = any(not (self.monitors[i]["worker"] and self.monitors[i]["worker"].is_alive())
+                          for i in sel if i in self.monitors)
+        self._enable(self.btn_start, has and any_stopped)
+        self._enable(self.btn_stop, has and any_running)
+
+    def _add(self):
+        MonitorDialog(self, default_monitor(), self._on_save_monitor, is_new=True)
+
+    def _edit(self):
+        ids = self._selected_ids()
+        if len(ids) != 1:
+            self.log("", "界面", "请先选中一个监控项再编辑", "warn")
+            return
+        it = self.monitors[ids[0]]
+        if it["worker"] and it["worker"].is_alive():
+            self.log("", "界面", "运行中的监控项请先停止再编辑", "warn")
+            return
+        MonitorDialog(self, it["cfg"], self._on_save_monitor, is_new=False)
+
+    def _duplicate(self):
+        ids = self._selected_ids()
+        if len(ids) != 1:
+            self.log("", "界面", "请先选中一个监控项再复制", "warn")
+            return
+        cfg = dict(self.monitors[ids[0]]["cfg"])
+        cfg["id"] = ""
+        cfg["name"] = (cfg["name"] or "监控") + " 副本"
+        MonitorDialog(self, cfg, self._on_save_monitor, is_new=True)
+
+    def _on_save_monitor(self, cfg):
+        self.monitors[cfg["id"]] = {"cfg": cfg, "wd": None, "worker": None, "start_ts": None}
+        self._save_config()
+        self._refresh_filters()
+        self._sync_rows()
+        self._update_actions()
+        self._update_stats()
+        self._auto_pane_height()
+        try:
+            self.tree.selection_set(cfg["id"])
+            self.tree.see(cfg["id"])
+        except tk.TclError:
+            pass
+        self.log("", "界面", f"已保存监控项「{cfg['name']}」", "ok")
+
+    def _delete(self):
+        ids = self._selected_ids()
+        if not ids:
+            return
+        running = [i for i in ids if self.monitors.get(i) and self.monitors[i]["worker"]
+                   and self.monitors[i]["worker"].is_alive()]
+        if running:
+            self.log("", "界面", "请先停止运行中的监控项再删除", "warn")
+            return
+        names = "、".join(self.monitors[i]["cfg"]["name"] for i in ids[:3])
+        if len(ids) > 3:
+            names += f" 等 {len(ids)} 项"
+        if not messagebox.askyesno("确认删除", f"确定删除：{names}？", parent=self):
+            return
+        for i in ids:
+            self.monitors.pop(i, None)
+        self._save_config()
+        self._refresh_filters()
+        self._sync_rows()
+        self._update_actions()
+        self._update_stats()
+        self._auto_pane_height()
+
+    # ---- 启停 ----
+    def _start_one(self, mid):
+        it = self.monitors.get(mid)
+        if not it or (it["worker"] and it["worker"].is_alive()):
+            return
+        cfg = it["cfg"]
+        name = cfg["name"]
+        wd = Watchdog(cfg, lambda msg, level="info", n=name, m=mid: self.log(m, n, msg, level))
+        target = wd.loop_watch if cfg["mode"] == "watch" else wd.loop_managed
+
+        def runner():
+            try:
+                target()
+            except Exception as e:
+                self.log(mid, name, f"[异常] 监控线程出错: {e}", "error")
+            finally:
+                self.log(mid, name, "[系统] 监控已结束", "info")
+
+        it["wd"] = wd
+        it["worker"] = threading.Thread(target=runner, daemon=True)
+        it["start_ts"] = time.time()
+        it["worker"].start()
+        self.log(mid, name, "[系统] 监控已启动", "ok")
+        self._update_actions()
+
+    def _stop_one(self, mid):
+        it = self.monitors.get(mid)
+        if it and it["wd"]:
+            it["wd"].stop()
+
+    def _start_sel(self):
+        ids = self._selected_ids()
+        if not ids:
+            self.log("", "界面", "请先在列表中选中要启动的监控项", "warn")
+            return
+        for mid in ids:
+            self._start_one(mid)
+
+    def _stop_sel(self):
+        for mid in self._selected_ids():
+            self._stop_one(mid)
+
+    def _start_all(self):
+        for mid in list(self.monitors):
+            self._start_one(mid)
+
+    def _stop_all(self):
+        for mid in list(self.monitors):
+            self._stop_one(mid)
+
+    def _open_proj(self):
+        ids = self._selected_ids()
+        if len(ids) != 1:
+            return
+        d = self.monitors[ids[0]]["cfg"]["proj_dir"]
+        if os.path.isdir(d):
+            os.startfile(d)
+        else:
+            self.log("", "界面", f"目录不存在：{d}", "error")
+
+    def _popup_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if iid:
+            if iid not in self.tree.selection():
+                self.tree.selection_set(iid)
+            self._update_actions()
+        menu = tk.Menu(self, tearoff=0, bg="white", fg=C["text"], activebackground=C["sel"],
+                       activeforeground=C["text"], bd=1, relief="solid", font=self.font_ui)
+        menu.add_command(label="▶  启动", command=self._start_sel)
+        menu.add_command(label="■  停止", command=self._stop_sel)
+        menu.add_separator()
+        menu.add_command(label="编辑…", command=self._edit)
+        menu.add_command(label="复制为新监控…", command=self._duplicate)
+        menu.add_command(label="打开项目目录", command=self._open_proj)
+        menu.add_separator()
+        menu.add_command(label="删除", command=self._delete)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def activate(self):
+        try:
+            self.deiconify()
+            self.lift()
+            self.focus_force()
+            self.attributes("-topmost", True)
+            self.after(500, lambda: self.attributes("-topmost", False))
+        except tk.TclError:
+            pass
+
+    def _on_close(self):
+        self._save_config()
+        for t in list(self._toasts):
+            try:
+                t.destroy()
+            except tk.TclError:
+                pass
+        self._stop_all()
+        deadline = time.time() + 3.0
+        for it in self.monitors.values():
+            w = it["worker"]
+            if w and w.is_alive():
+                w.join(timeout=max(0.05, deadline - time.time()))
+        self.destroy()
+
+    def _open_logs(self):
+        os.makedirs(LOG_DIR, exist_ok=True)
+        os.startfile(LOG_DIR)
+
+    def _clear_log(self):
+        self.log_buf = []
+        self._render_log(scroll=False)
+
+    def _copy_log(self):
+        try:
+            content = self.txt.get("1.0", "end-1c")
+            self.clipboard_clear()
+            self.clipboard_append(content)
+            self.log("", "界面", f"已复制 {content.count(chr(10)) + 1 if content else 0} 行日志到剪贴板", "ok")
+        except tk.TclError:
+            pass
+
+    # ---- 定时刷新 ----
+    def _tick(self):
+        self._sync_rows()
+        running = sum(1 for it in self.monitors.values()
+                      if it["worker"] and it["worker"].is_alive())
+        if running:
+            self.badge.config(text=f"● {running} 个运行中", bg=C["green"])
+        else:
+            self.badge.config(text="● 空闲", bg="#9aa4b2")
+        self._update_stats()
+        self._update_actions()
+        self.after(500, self._tick)
+
+    def _update_stats(self):
+        n = len(self.monitors)
+        running = sum(1 for it in self.monitors.values()
+                      if it["worker"] and it["worker"].is_alive())
+        polls = sum(it["wd"].stats["polls"] for it in self.monitors.values() if it["wd"])
+        resumes = sum(it["wd"].stats["resumes"] for it in self.monitors.values() if it["wd"])
+        rates = sum(it["wd"].stats["rate_hits"] for it in self.monitors.values() if it["wd"])
+        self.lbl_count.config(text=f"{n} 个 · {running} 运行中")
+        self.lbl_stats.config(text=f"监控 {n} 个 · 运行 {running} 个 · 本会话巡检 {polls} · "
+                                   f"续跑 {resumes} · 限速 {rates}")
+
+    # ---- 日志 ----
+    def log(self, mid, name, msg, level="info"):
+        ts = datetime.datetime.now().strftime("%m-%d %H:%M:%S")
+        if msg.startswith(("[系统]", "[启动]", "[执行]")):
+            level = "sys"
+        elif msg.startswith("↳"):
+            level = "detail"          # 补充说明，颜色更浅，避免抢主行
+        line = f"[{ts}] [{name}] {msg}" if name else f"[{ts}] {msg}"
+        with self.log_lock:
+            self.log_q.append((line, level, mid))
+        self._file_log(line)
+        if self._should_toast(msg, level):
+            self.toast_q.append((name or "看门狗", msg, "error" if level == "error" else
+                                 ("ok" if msg.startswith("<<<") and ("成功" in msg or "完成" in msg) else "warn")))
+
+    @staticmethod
+    def _should_toast(msg, level):
+        if level == "error":
+            return True
+        if msg.startswith(("[放弃]", "[认证错误]", "[异常]")):
+            return True
+        if msg.startswith("<<<") and ("成功" in msg or "完成" in msg):
+            return True
+        return False
+
+    def _file_log(self, line):
+        try:
+            os.makedirs(LOG_DIR, exist_ok=True)
+            name = datetime.datetime.now().strftime("watchdog-%Y%m%d.log")
+            with open(os.path.join(LOG_DIR, name), "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
+    def _log_pass(self, item):
+        line, level, mid = item
+        if level == "stream" and not self.var_show_raw.get():
+            return False
+        if self.var_err_only.get() and level not in ("error", "warn"):
+            return False
+        if self._filter_mid and mid != self._filter_mid:
+            return False
+        kw = self.v_search.get().strip().lower()
+        if kw and kw not in line.lower():
+            return False
+        return True
+
+    def _schedule_render(self):
+        if self._render_job:
+            try:
+                self.after_cancel(self._render_job)
+            except tk.TclError:
+                pass
+        self._render_job = self.after(260, self._render_log)
+
+    def _update_placeholder(self):
+        if not hasattr(self, "log_ph"):
+            return
+        try:
+            empty = self.txt.index("end-1c") == "1.0"
+        except tk.TclError:
+            return
+        if empty:
+            self.log_ph.place(x=self.px(14), y=self.px(12))
+        else:
+            self.log_ph.place_forget()
+
+    def _render_log(self, scroll=True):
+        self._render_job = None
+        try:
+            lines = [ln for ln in self.log_buf if self._log_pass(ln)]
+            self.txt.config(state="normal")
+            self.txt.delete("1.0", "end")
+            for line, level, _mid in lines[-self.LOG_MAX:]:
+                self.txt.insert("end", line + "\n", level)
+            self.txt.config(state="disabled")
+            if scroll and self.var_autoscroll.get():
+                self.txt.see("end")
+            self._update_placeholder()
+        except tk.TclError:
+            pass
+
+    def _pump_log(self):
+        with self.log_lock:
+            items, self.log_q = self.log_q[:], []
+        if items:
+            self.log_buf.extend(items)
+            if len(self.log_buf) > self.LOG_MAX:
+                self.log_buf = self.log_buf[-self.LOG_MAX:]
+            shown = [it for it in items if self._log_pass(it)]
+            if shown:
+                try:
+                    self.txt.config(state="normal")
+                    for line, level, _mid in shown:
+                        self.txt.insert("end", line + "\n", level)
+                    total = int(self.txt.index("end-1c").split(".")[0])
+                    if total > self.LOG_MAX + 1200:
+                        self.txt.config(state="disabled")
+                        self._render_log()
+                    else:
+                        self.txt.config(state="disabled")
+                        if self.var_autoscroll.get():
+                            self.txt.see("end")
+                    self._update_placeholder()
+                except tk.TclError:
+                    pass
+        while self.toast_q:
+            name, msg, lvl = self.toast_q.pop(0)
+            if self.var_notify.get():
+                self._toast(name, msg, lvl)
+        self.after(200, self._pump_log)
+
+    def _toast(self, title, msg, level="info"):
+        try:
+            self._toasts = [t for t in self._toasts if t.winfo_exists()]
+            while len(self._toasts) >= 3:
+                self._toasts.pop(0).destroy()
+            t = Toast(self, title, msg[:120], level, index=len(self._toasts))
+            self._toasts.append(t)
+        except tk.TclError:
+            pass
+
+
+# ---------------- 启动 ----------------
+
+def enable_dpi_awareness():
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+        # 独立 AppUserModelID：任务栏用本程序图标，而不是 pythonw 的图标
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Watchdog.AI.Assistant")
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+def load_icon_photo(target):
+    """把应用图标渲染成指定像素的 PhotoImage（有 Pillow 用高质量缩放，否则整数抽样）。"""
+    target = max(12, int(target))
+    if not os.path.exists(ICON_PNG):
+        return None
+    try:
+        import io
+        import base64
+        from PIL import Image
+        im = Image.open(ICON_PNG).convert("RGBA")
+        im = im.resize((target, target), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return tk.PhotoImage(data=base64.b64encode(buf.getvalue()).decode("ascii"))
+    except Exception:
+        pass
+    try:
+        ph = tk.PhotoImage(file=ICON_PNG)
+        factor = max(1, int(round(ph.width() / float(target))))
+        if factor > 1:
+            ph = ph.subsample(factor, factor)
+        return ph
+    except Exception:
+        return None
+
+
+def acquire_single_instance():
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
+        s.listen(2)
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+def serve_activation(lock, app):
+    """第二实例连上来时，把已有窗口唤到前台"""
+    while True:
+        try:
+            conn, _ = lock.accept()
+            try:
+                conn.recv(16)
+            finally:
+                conn.close()
+            try:
+                app.after(0, app.activate)
+            except Exception:
+                return
+        except OSError:
+            return
+
+
+def notify_running_instance():
+    try:
+        c = socket.create_connection(("127.0.0.1", SINGLE_INSTANCE_PORT), timeout=1.0)
+        c.sendall(b"activate")
+        c.close()
+        return True
+    except OSError:
+        return False
+
+
+def selftest():
+    app = App()
+    app.log("", "自检", "UI 构建成功", "ok")
+    dlg = MonitorDialog(app, default_monitor(proj_dir=APP_DIR), lambda _c: None, is_new=True)
+    app.after(600, dlg.destroy)
+    app.after(1500, app.destroy)
+    app.mainloop()
+    print("SELFTEST OK")
+
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        enable_dpi_awareness()
+        selftest()
+        sys.exit(0)
+    enable_dpi_awareness()
+    lock = acquire_single_instance()
+    if lock is None:
+        notify_running_instance()
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo("看门狗", "程序已在运行中（单实例模式）。已尝试唤出已有窗口；"
+                            "若未出现，请在任务栏查找，或结束旧的看门狗进程后再启动。")
+        sys.exit(1)
+    app = App()
+    threading.Thread(target=serve_activation, args=(lock, app), daemon=True).start()
+    app.mainloop()

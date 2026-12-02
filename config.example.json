@@ -1,0 +1,39 @@
+{
+  "monitors": [
+    {
+      "id": "demo0001",
+      "name": "重构任务（托管模式）",
+      "engine": "claude",
+      "mode": "managed",
+      "proj_dir": "D:/code/my-project",
+      "task": "继续完成 TODO.md 里的任务，全部完成前不要停",
+      "session_id": "",
+      "interval": 60,
+      "max_retry": 30,
+      "cooldown": 300,
+      "stale": 120,
+      "backoff": 60,
+      "backoff_max": 300,
+      "skip_perm": true
+    },
+    {
+      "id": "demo0002",
+      "name": "盯主力会话（盯会话模式）",
+      "engine": "claude",
+      "mode": "watch",
+      "proj_dir": "D:/code/my-project",
+      "task": "",
+      "session_id": "",
+      "interval": 30,
+      "max_retry": 30,
+      "cooldown": 300,
+      "stale": 120,
+      "backoff": 60,
+      "backoff_max": 300,
+      "skip_perm": true
+    }
+  ],
+  "auto_restore": false,
+  "notify": true,
+  "running_ids": []
+}
