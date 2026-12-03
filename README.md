@@ -1,57 +1,67 @@
-# AgentWatchDog（看门狗）
+# AgentWatchDog
 
-![License](https://img.shields.io/badge/license-MIT-green.svg)
-![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)
-![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)
+**English** · [简体中文](README.zh-CN.md)
 
-> Windows 桌面看门狗：盯住你的 Claude Code / Codex CLI 会话，限速卡死时自动续跑，人不在电脑前任务也不断线。
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
+[![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](#requirements)
+[![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#requirements)
+[![Single file](https://img.shields.io/badge/source-single%20file-orange.svg)](watchdog_app.pyw)
 
-![主界面](docs/screenshot-main.png)
+> **Your coding agent dies at 3 AM. AgentWatchDog types "continue" for you.**
+>
+> A desktop watchdog for **Claude Code** and **Codex CLI**: it notices when a long run dies on a
+> **429 rate limit** or an **API error**, backs off, then resumes **the same session** — so the
+> refactor you started at midnight is actually finished when you wake up.
 
-## 这是什么
+![Main window](docs/screenshot-main.png)
 
-用 Claude Code / Codex CLI 跑长任务（大规模重构、批量迁移、通宵跑改造）时经常遇到：
+---
 
-- **429 限速**：账号每分钟 token 用量超了，CLI 报错停下，等你回来手动发一句「继续」；
-- **API 报错**：网络抖动、配额用满，会话最后一行是 `api_error`，任务卡死；
-- **人不在**：任务半夜停了，第二天早上才发现一整晚白等。
+## The problem
 
-看门狗就是为这个场景写的，提供两种用法：
+You kick off a big refactor at midnight and go to sleep.
 
-- **托管模式**：任务由它拉起无头 CLI 进程（`claude -p` / `codex exec`），逐行流式读输出，命中限速自动退避、自动发「继续」；
-- **盯会话模式**（仅 Claude）：你自己在终端里跑 Claude Code，它按巡检间隔轮询你的会话文件，识别卡死后自动接管续跑。
-
-纯 Python 标准库实现（GUI 用 tkinter），**单文件、无第三方依赖**，克隆下来就能跑。
-
-## 功能特性
-
-- **双引擎**：支持 Claude Code（`claude`）与 Codex CLI（`codex`），npm 全局安装即可被自动发现
-- **两种模式**
-  - **托管模式**：任务描述经 stdin 传给 CLI（规避 Windows cmd 引号转义），无头运行、流式读输出、限速自动退避续跑
-  - **盯会话模式**（仅 Claude）：轮询 `~/.claude/projects` 下的会话 JSONL 文件，识别卡死并自动接管
-- **多监控项并行**：每项独立的引擎 / 项目目录 / 模式 / 目标会话 / 参数，互不影响，可分别启停
-- **会话锁定**：续跑一律 `--resume <session_id>` 钉死目标会话，不会串到同目录里更新的会话
-- **接管静默门槛**：CLI 还在自己内部重试时先不插手，避免两个进程同时写一个会话
-- **进程树级停止**：`taskkill /PID <pid> /T /F` 按树终止，不留孤儿 node 进程
-- **实时进度**：直接跟随会话文件，把「助手说了什么 / 调了什么工具」翻译成日志；30 秒心跳 + 结束汇总（用时 / 会话增长 / 动作数）
-- **自定义错误规则**：不止 429——每个监控项可配多条正则（如 `Overloaded`、`529`、`ECONNRESET`），CLI 输出或会话报错命中任一条就按同款退避流程自动续跑
-- **人话报错**：429 →「账号每分钟的 token 用量超了（429 限流），不是程序出错」；401 → 提示检查 API Key / 登录状态 / 代理
-- **桌面级体验**：列排序、右键菜单、日志四维过滤（按监控项 / 关键字 / 只看异常 / 原始输出）、右下角事件气泡、高 DPI 不模糊、单实例保护
-
-![监控项配置](docs/screenshot-dialog.png)
-
-## 环境要求
-
-- Windows 10 / 11
-- Python 3.8+（需带 tkinter，官方安装包默认带）
-- Claude Code CLI 或 Codex CLI（npm 全局安装）：
-
-```bash
-npm install -g @anthropic-ai/claude-code   # claude
-npm install -g @openai/codex               # codex
+```
+02:47  claude -p "finish everything in TODO.md"
+02:47  … 400 files edited …
+03:12  API Error: 429 {"type":"rate_limit_error"}
+03:12  process exited
 ```
 
-## 快速开始
+Nothing runs for the next six hours. You find out at 9 AM. The fix — typing `continue` — takes
+one second, and you weren't there to type it.
+
+AgentWatchDog sits next to the CLI and does four things: **watch**, **detect**, **wait**, **resume**.
+If the failure is authentication (`401`), it stops instead of burning your quota on a loop that
+can never succeed.
+
+```mermaid
+flowchart LR
+    A[Start task] --> B[CLI runs]
+    B --> C{Read output /<br/>session tail}
+    C -->|healthy| B
+    C -->|429 · API error ·<br/>your custom regex| D[Back off<br/>60s → 120s → 240s …]
+    D --> E["--resume SESSION_ID<br/>+ 'continue'"]
+    E --> B
+    C -->|401 / auth error| F[Stop —<br/>retrying can't help]
+```
+
+## Requirements
+
+- **Windows 10 / 11** (uses `taskkill` / `tasklist` for process trees — see [Limitations](#limitations))
+- **Python 3.8+** with tkinter (included in the official Windows installer)
+- **Claude Code** and/or **Codex CLI**, installed globally:
+
+```bash
+npm install -g @anthropic-ai/claude-code   # provides `claude`
+npm install -g @openai/codex               # provides `codex`
+```
+
+No pip install. No virtualenv. No `node_modules` for this tool. One `.pyw` file, Python standard
+library only.
+
+## Quick start
 
 ```bat
 git clone https://github.com/lgtGitHub/AgentWatchDog.git
@@ -59,93 +69,160 @@ cd AgentWatchDog
 pythonw watchdog_app.pyw
 ```
 
-- 用 `pythonw` 无控制台窗口运行；调试时用 `python watchdog_app.pyw` 能看到异常栈
-- 首次启动自动生成 `config.json`（已被 .gitignore 忽略，不会提交）；点工具栏「添加」建第一个监控项即可
-- 想开机双击运行：新建桌面快捷方式，目标填 `pythonw <仓库路径>\watchdog_app.pyw`，起始目录填仓库路径，图标选 `watchdog.ico`
+1. Click **Add**, pick a project folder and an engine.
+2. Paste the task into **Task** (managed mode) — e.g. *"keep working through TODO.md until everything is done, don't stop"*.
+3. Click **Start**. Close the window if you like; the run continues.
 
-## 两种模式详解
+`config.json` is generated on first launch (git-ignored). Use `python watchdog_app.pyw` instead of
+`pythonw` if you want to see tracebacks.
 
-### 托管模式（claude / codex）
+## Two modes
 
-任务由看门狗启动的 CLI 进程执行：
+### Managed — the watchdog owns the process
 
-1. 在「任务描述」里写下要跑的活（如「继续完成 TODO.md 里的任务，全部完成前不要停」）
-2. 点启动后，看门狗在「项目目录」下拉起无头 CLI：`claude -p`（或 `codex exec`），任务经 stdin 传入
-3. 输出逐行流式写进日志；命中限速（429 / rate limit 等）或自定义错误规则 → 退避等待 → 自动发「继续」续跑同一会话
-4. 401 等认证错误不会盲目重试，直接报错停止——这种情况重试没有意义
+It spawns the CLI itself (`claude -p` / `codex exec`), pipes the task through stdin, streams output
+line by line, and resumes with `--resume` when a retryable error shows up.
 
-### 盯会话模式（仅 Claude）
+Best for: unattended batch jobs, overnight refactors, anything you schedule and walk away from.
 
-你自己在终端里用 Claude Code 干活，看门狗在旁边盯梢：
+### Watch — you drive, it stands by *(Claude only)*
 
-1. 不填任务描述，引擎选 claude、模式选「盯会话」
-2. 每轮巡检查会读项目目录对应会话文件的末尾 128KB，最后一条真实记录是 `api_error` 或 `<synthetic>` 合成消息即判定卡死（记账行如 `last-prompt` / `cost-state` 会被跳过，不会挡住报错）
-3. 判定卡死后先过「接管静默」门槛（默认 120 秒）——报错太新说明 CLI 可能还在自己重试，先不插手
-4. 静默期满仍卡死 → 用 `--resume <id>` 精确续跑那个会话，发的指令就是一句「继续」
+You run Claude Code yourself in a terminal. The watchdog polls your session JSONL and takes over only
+if the session has been dead long enough that the CLI has clearly given up.
 
-「目标会话」留空 = 盯项目目录里最新的会话；也可以从下拉里锁定指定会话。
+Best for: interactive work where you *might* step away — it covers for you without hijacking a
+session you're actively typing into.
 
-![运行日志](docs/screenshot-logs.png)
+| | Managed | Watch |
+|---|---|---|
+| Who starts the CLI | Watchdog | You |
+| Engines | `claude`, `codex` | `claude` |
+| Resumes after | any retryable error | dead session (last record is `api_error`) |
+| Risk of double-writing a session | none | guarded by the quiet-period threshold |
 
-## 配置项说明
+![Monitor dialog](docs/screenshot-dialog.png)
 
-每个监控项的字段（界面上一一对应，示例见 [config.example.json](config.example.json)）：
+## Configuration
 
-| 字段 | 说明 | 默认值 | 取值范围 |
+Every field maps 1:1 to the dialog. See [`config.example.json`](config.example.json).
+
+| Field | Meaning | Default | Range |
 |---|---|---|---|
-| `engine` | CLI 引擎 | `claude` | `claude` / `codex` |
-| `mode` | 模式 | `managed` | `managed`（托管）/ `watch`（盯会话） |
-| `proj_dir` | 项目目录（CLI 的工作目录） | 空 | — |
-| `task` | 托管模式的任务描述（stdin 传入） | 空 | — |
-| `session_id` | 锁定的目标会话；空 = 最新会话 | 空 | — |
-| `interval` | 巡检间隔（秒） | 60 | 10–3600 |
-| `max_retry` | 单次触发的最大续跑次数 | 30 | 1–200 |
-| `cooldown` | 同一卡死状态的冷却（秒），防止反复触发 | 300 | 30–3600 |
-| `stale` | 接管静默门槛（秒），0 = 立即接管 | 120 | 0–3600 |
-| `backoff` | 首次续跑前的退避等待（秒） | 60 | 10–3600 |
-| `backoff_max` | 单次等待的上限（每次 ×2 封顶） | 300 | ≤ 7200 |
-| `skip_perm` | 跳过 CLI 的权限确认 | `true` | 见下方安全提示 |
-| `err_patterns` | 自定义错误正则（数组，每条不分大小写），命中即自动续跑；与内置 429 叠加生效 | `[]` | 合法正则 |
+| `engine` | CLI to drive | `claude` | `claude` / `codex` |
+| `mode` | Operating mode | `managed` | `managed` / `watch` |
+| `proj_dir` | Working directory for the CLI | empty | — |
+| `task` | Task text, passed via stdin (managed) | empty | — |
+| `session_id` | Pin to one session; empty = newest | empty | — |
+| `interval` | Poll interval (seconds) | 60 | 10–3600 |
+| `max_retry` | Max resumes per trigger | 30 | 1–200 |
+| `cooldown` | Cooldown for the same stuck state (seconds) | 300 | 30–3600 |
+| `stale` | Quiet period before takeover (seconds), 0 = immediate | 120 | 0–3600 |
+| `backoff` | First wait before resuming (seconds) | 60 | 10–3600 |
+| `backoff_max` | Ceiling for the doubling wait | 300 | ≤ 7200 |
+| `skip_perm` | Skip the CLI's permission prompts | `true` | see warning |
+| `err_patterns` | Extra case-insensitive regexes that also trigger a resume | `[]` | valid regex |
 
-全局选项：`auto_restore`（启动时恢复上次运行，默认关）、`notify`（事件气泡提醒，默认开）。
+Global: `auto_restore` (restore last run on launch, default off), `notify` (desktop toasts, default on).
 
-**安全提示**：`skip_perm` 对应 `claude --dangerously-skip-permissions` / `codex --dangerously-bypass-approvals-and-sandbox`，意味着无人值守时 CLI 可以**不经确认执行任何命令**。只对可信项目使用；不放心就关掉它，代价是 CLI 可能卡在权限确认上等不到人。
+> [!WARNING]
+> `skip_perm` maps to `claude --dangerously-skip-permissions` /
+> `codex --dangerously-bypass-approvals-and-sandbox`. Unattended, that means the agent can run **any
+> command without asking**. Use it only on projects you'd let a stranger with commit access touch.
+> Turn it off and the run may stall forever on a permission prompt — that's the trade.
 
-## 工作原理
+## How it works
 
-- **会话文件定位**：Claude Code 的每个会话是 `~/.claude/projects/<编码路径>/<session-uuid>.jsonl`，编码规则 = 把项目绝对路径里所有非字母数字字符替换成 `-`（注意 `_` 会变 `-`）
-- **卡死判定**：读会话文件末尾 128KB，最后一条真实记录含 `"subtype":"api_error"`（服务端报错事件）或 `<synthetic>`（CLI 展示错误用的合成消息）
-- **错误分类**：`429 / TooManyRequests / tpm/rpm / rate limit / quota` 或自定义 `err_patterns` 任一条 → 退避重试；`401 / Unauthorized / invalid key` → 不重试直接停（盯会话模式跳过接管）；其他 → 记录退出码结束本轮
-- **退避策略**：首次等待 `backoff` 秒，之后每次 ×2，封顶 `backoff_max`；续跑成功的条件是输出不再命中限速特征和自定义规则
-- **防串台三件套**（详见[开发笔记](docs/IMPLEMENTATION.md)）
-  1. 触发续跑时把卡住会话的 session id 钉死，一律 `--resume <id>`，不用 `--continue`（后者会续到"目录里最新"的会话）
-  2. 接管静默门槛：报错太新（CLI 还在自己内部重试）时先等，避免双进程同写一个会话
-  3. 停止按进程树杀：npm 的 `claude.cmd` 只是 shim，真正的进程树是 `cmd.exe → node.exe`，只 terminate shim 会留下孤儿 node 继续写会话
-- **实时进度**：`claude -p` 在结束前不打印过程，所以看门狗直接读它正在写的会话 JSONL，边跑边翻译成 `[进展]` 日志
+The interesting part isn't "send continue on 429". It's not writing your `continue` into the wrong
+session while two processes fight over the same file. Three mechanisms do that:
 
-> 一个容易误解的点：「Claude 内部重发」≠「看门狗发继续」。CLI 进程内部把失败的请求重发 N 次不产生用户消息；看门狗每次续跑都是**新起一个 CLI 进程**，对话里恰好多 **1 条**「继续」。日志里用 `[重发]` / `[执行]` 两个标签区分。
+**1. Session pinning.** A resume always targets `--resume <session-id>` resolved at the moment of
+failure, never `--continue`. `--continue` means "newest session in this directory" — and during a
+backoff that can last 30 minutes, "newest" may well be a session you opened yourself in another tab.
+The watchdog pins the id and resumes exactly that conversation.
 
-## 已知限制
+**2. Quiet-period threshold** (`stale`, default 120s). A session whose last line is `api_error` is
+not necessarily dead — the CLI retries internally for a while, and the file sits unchanged the whole
+time. Taking over too early means two processes writing one session. The watchdog waits for the file
+to go quiet first.
 
-- 无「用户正手动开着这个会话」的检测——只有静默门槛做低成本缓解，彻底解决需要进程级归属判断
-- 巡检每次读末尾 128KB，未做增量读取（长时间盯盘有一定 I/O）
-- 无托盘常驻 / 开机自启；统计重启归零；单次 CLI 无超时
-- 退避倍数固定 ×2；日志无保留天数策略
-- **Windows 专属**：进程管理用了 `taskkill` / `tasklist`，暂不支持 macOS / Linux
+**3. Process-tree kill.** On Windows, npm's `claude.cmd` is a shim: the real tree is
+`cmd.exe → node.exe`. Terminating the shim leaves an orphan `node` that keeps writing the session and
+keeps the stdin handle open. The watchdog kills with `taskkill /PID <pid> /T /F`.
 
-更多细节（架构分层、v3.1–v3.6 演进记录、踩坑与实测结论、路线图）见 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md)。
+Two more things worth knowing:
 
-## 开发
+- **Progress comes from the session file, not stdout.** `claude -p` prints nothing until it exits, so
+  the watchdog tails the JSONL the CLI is writing and translates it into `[progress]` lines (what the
+  assistant said, which tool it called). 30-second heartbeat, summary at the end.
+- **`[retry]` ≠ `[resume]`.** The CLI retries failed HTTP requests internally — those produce no user
+  message. Each watchdog resume is a *new CLI process* and adds exactly one `continue` to the
+  transcript. The log labels them differently (`[重发]` = CLI's own retry, `[执行]` = watchdog resumed)
+  so you can tell which happened.
+
+> [!NOTE]
+> The UI and log output are in Chinese. The code, config keys and this README are English-friendly;
+> the labels are not yet localized. Log tag glossary: `[执行]` resume · `[重发]` CLI's internal retry ·
+> `[进展]` progress · `[等待]` backoff wait · `[完成]` run finished · `[限速]` rate-limit hit.
+
+![Run log: execute → retry → progress → wait → resume](docs/screenshot-logs.png)
+
+## Stuck detection, precisely
+
+A session counts as stuck when the last *real* record in its tail (last 128 KB of
+`~/.claude/projects/<encoded-path>/<uuid>.jsonl`) contains `"subtype":"api_error"` or is a
+`<synthetic>` message. Bookkeeping lines (`last-prompt`, `cost-state`) are skipped so they can't mask
+an error underneath.
+
+Error classification:
+
+| Output matches | Action |
+|---|---|
+| `429` / `TooManyRequests` / `tpm` / `rpm` / `rate limit` / `quota` | back off and resume |
+| any of your `err_patterns` | back off and resume |
+| `401` / `Unauthorized` / `invalid key` | stop — retrying can't fix credentials |
+| anything else | log the exit code, end the run |
+
+Backoff doubles from `backoff` up to `backoff_max` (`60 → 120 → 240 → 300 → 300 …`).
+
+## How it differs from the alternatives
+
+| | Monitors agents | Auto-resumes | Codex too | Desktop UI | Custom error rules |
+|---|---|---|---|---|---|
+| [abtop](https://github.com/graykode/abtop) | ✅ | ❌ | ✅ | TUI | ❌ |
+| [autoclaude](https://github.com/henryaj/autoclaude) | ✅ | ✅ | ❌ | ❌ | ❌ |
+| [cux](https://github.com/inulute/cux) | ✅ | ✅ (rotates accounts) | ❌ | ❌ | ❌ |
+| **AgentWatchDog** | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+Dashboards tell you the run died. This one brings it back.
+
+## Limitations
+
+Stated plainly, because you'll hit them:
+
+- **Windows only.** Process management is `taskkill` / `tasklist`. macOS/Linux would need a different
+  kill path and isn't done.
+- **No "user is typing in this session" detection.** The quiet period is a cheap mitigation, not a
+  real fix — a proper fix needs process-level ownership.
+- **No tray icon, no autostart.** Make a shortcut if you want it at login.
+- **Stats reset on restart.** No history, no log rotation policy.
+- **Tail-only reads** (128 KB per poll, not incremental) — fine for a few monitors, wasteful if you
+  watch a dozen.
+- **Watch mode is Claude-only** — Codex doesn't expose a readable session file.
+
+## Development
 
 ```bat
-python -m py_compile watchdog_app.pyw          # 语法检查
-python watchdog_app.pyw --selftest             # 构建主窗口 + 对话框，1.5 秒自动退出
+python -m py_compile watchdog_app.pyw     :: syntax check
+python watchdog_app.pyw --selftest        :: build the UI, auto-exit after 1.5s
 ```
 
-- 主程序约 2100 行，四层结构：工具函数层 / Watchdog 类（每监控项一个实例，daemon 线程）/ MonitorDialog / App（主窗口）
-- worker 线程经日志队列 + `after(200ms)` 泵回 tkinter 主线程，规避线程安全问题
-- 重新生成图标：`icon_source.png` 出发，Pillow 片段见[开发笔记](docs/IMPLEMENTATION.md)
-- 单实例保护占用 `127.0.0.1:47812`，可用环境变量 `WATCHDOG_PORT` 改端口（调试用）
+~2,200 lines, four layers: utilities / `Watchdog` (one instance per monitor, daemon thread) /
+`MonitorDialog` / `App` (main window). Worker threads hand logs to the tkinter thread through a queue
+drained by `after(200ms)`. Single-instance guard binds `127.0.0.1:47812` (override with
+`WATCHDOG_PORT`).
+
+Deeper notes — architecture, the v3.1→v3.6 changelog, and the measured facts that shaped the design —
+are in [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) (Chinese).
 
 ## License
 
