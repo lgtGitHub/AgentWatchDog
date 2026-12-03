@@ -14,7 +14,9 @@
 > **429 rate limit** or an **API error**, backs off, then resumes **the same session** — so the
 > refactor you started at midnight is actually finished when you wake up.
 
-![Main window](docs/screenshot-main.png)
+*A real run: hit 429, resumed 3/30, made progress, got limited again, scheduled retry 4/30 for 8 minutes later.*
+
+![Run log](docs/screenshot-run.png)
 
 ---
 
@@ -102,6 +104,8 @@ session you're actively typing into.
 
 ![Monitor dialog](docs/screenshot-dialog.png)
 
+![Main window: one row per task, start/stop independently](docs/screenshot-main.png)
+
 ## Configuration
 
 Every field maps 1:1 to the dialog. See [`config.example.json`](config.example.json).
@@ -163,8 +167,6 @@ Two more things worth knowing:
 > The UI and log output are in Chinese. The code, config keys and this README are English-friendly;
 > the labels are not yet localized. Log tag glossary: `[执行]` resume · `[重发]` CLI's internal retry ·
 > `[进展]` progress · `[等待]` backoff wait · `[完成]` run finished · `[限速]` rate-limit hit.
-
-![Run log: execute → retry → progress → wait → resume](docs/screenshot-logs.png)
 
 ## Stuck detection, precisely
 

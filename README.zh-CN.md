@@ -12,7 +12,9 @@
 > Windows 桌面看门狗：盯住你的 **Claude Code / Codex CLI** 会话，遇到 **429 限速**或 **API 报错**时自动退避、
 > 自动续跑**同一个会话**——半夜启动的重构，早上起来是真跑完了。
 
-![主界面](docs/screenshot-main.png)
+*一次真实运行：429 被拦下、第 3/30 次续跑、跑出进展、再次限速、第 4/30 次排在 8 分钟后。*
+
+![运行日志](docs/screenshot-run.png)
 
 ---
 
@@ -95,6 +97,8 @@ pythonw watchdog_app.pyw
 | 双写会话风险 | 无 | 由「接管静默」门槛兜住 |
 
 ![监控项配置](docs/screenshot-dialog.png)
+
+![主界面：一行一个任务，可分别启停](docs/screenshot-main.png)
 
 ## 配置项
 
