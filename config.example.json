@@ -37,5 +37,8 @@
   ],
   "auto_restore": false,
   "notify": true,
-  "running_ids": []
+  "running_ids": [],
+  "lang": "zh",
+  "resume_zh": "继续",
+  "resume_en": "continue"
 }

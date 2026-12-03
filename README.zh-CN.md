@@ -10,7 +10,7 @@
 > **半夜三点 agent 挂了，看门狗替你敲下「继续」。**
 >
 > Windows 桌面看门狗：盯住你的 **Claude Code / Codex CLI** 会话，遇到 **429 限速**或 **API 报错**时自动退避、
-> 自动续跑**同一个会话**——半夜启动的重构，早上起来是真跑完了。
+> 自动续跑**同一个会话**——半夜启动的重构，早上起来是真跑完了。中英双语界面，工具栏一键切换。
 
 *一次真实运行：429 被拦下、第 3/30 次续跑、跑出进展、再次限速、第 4/30 次排在 8 分钟后。*
 
@@ -70,6 +70,7 @@ pythonw watchdog_app.pyw
 1. 点「添加」，选项目目录和引擎
 2. 在「任务描述」里写下要跑的活（托管模式），如「继续完成 TODO.md 里的任务，全部完成前不要停」
 3. 点「启动」。窗口关掉也没关系，任务照跑
+4. 界面默认中文；点工具栏「EN」切英文（英文界面下按钮显示「中文」）。运行中的监控不受影响，新日志跟随新语言
 
 首次启动自动生成 `config.json`（已被 .gitignore 忽略）。想看异常栈就用 `python watchdog_app.pyw` 代替
 `pythonw`。
@@ -100,6 +101,10 @@ pythonw watchdog_app.pyw
 
 ![主界面：一行一个任务，可分别启停](docs/screenshot-main.png)
 
+工具栏一键切换中英文——窗口标题、按钮、列名、日志、报错解释全部即时跟随：
+
+![英文界面](docs/screenshot-main-en.png)
+
 ## 配置项
 
 界面字段一一对应，示例见 [`config.example.json`](config.example.json)。
@@ -120,7 +125,9 @@ pythonw watchdog_app.pyw
 | `skip_perm` | 跳过 CLI 的权限确认 | `true` | 见下方安全提示 |
 | `err_patterns` | 额外错误正则（不分大小写），命中即续跑 | `[]` | 合法正则 |
 
-全局：`auto_restore`（启动时恢复上次运行，默认关）、`notify`（事件气泡，默认开）。
+全局：`auto_restore`（启动时恢复上次运行，默认关）、`notify`（事件气泡，默认开）、`lang`（界面语言
+`zh` / `en`，默认 `zh`）、`resume_zh` / `resume_en`（续跑语句——每次续跑发给 CLI 的那句话，中英文各存一条、
+按当前界面语言取用，默认「继续」 / `"continue"`，留空恢复默认；工具栏「续跑语句…」可编辑）。
 
 > [!WARNING]
 > `skip_perm` 对应 `claude --dangerously-skip-permissions` /
@@ -192,14 +199,15 @@ terminate shim 会留下孤儿 `node` 继续写会话、继续攥着 stdin 句�
 
 ```bat
 python -m py_compile watchdog_app.pyw     :: 语法检查
-python watchdog_app.pyw --selftest        :: 构建主窗口 + 对话框，1.5 秒自动退出
+python watchdog_app.pyw --selftest        :: 构建主窗口 + 对话框 + 双语切换重建，约 2 秒自动退出
 ```
 
-约 2200 行，四层结构：工具函数层 / `Watchdog` 类（每监控项一个实例，daemon 线程）/ `MonitorDialog` /
+约 2600 行，四层结构：工具函数层 / `Watchdog` 类（每监控项一个实例，daemon 线程）/ `MonitorDialog` /
 `App`（主窗口）。worker 线程经日志队列 + `after(200ms)` 泵回 tkinter 主线程。单实例保护占用
-`127.0.0.1:47812`，可用 `WATCHDOG_PORT` 改端口。
+`127.0.0.1:47812`，可用 `WATCHDOG_PORT` 改端口。所有用户可见文案走 `tr(中文, English)` 在产出点取值，
+切语言 = 写盘 + `_rebuild_ui()` 整树重建界面（数据与日志缓冲不动）。
 
-架构分层、v3.1–v3.6 演进记录、踩坑与实测结论见 [开发笔记](docs/IMPLEMENTATION.md)。
+架构分层、v3.1–v3.7 演进记录、踩坑与实测结论见 [开发笔记](docs/IMPLEMENTATION.md)。
 
 ## License
 

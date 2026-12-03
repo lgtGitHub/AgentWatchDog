@@ -74,6 +74,7 @@ pythonw watchdog_app.pyw
 1. Click **Add**, pick a project folder and an engine.
 2. Paste the task into **Task** (managed mode) — e.g. *"keep working through TODO.md until everything is done, don't stop"*.
 3. Click **Start**. Close the window if you like; the run continues.
+4. The UI starts in Chinese. Click **EN** in the toolbar to switch to English (the button reads **中文** in English mode). Running monitors are unaffected; new log lines follow the new language.
 
 `config.json` is generated on first launch (git-ignored). Use `python watchdog_app.pyw` instead of
 `pythonw` if you want to see tracebacks.
@@ -106,6 +107,11 @@ session you're actively typing into.
 
 ![Main window: one row per task, start/stop independently](docs/screenshot-main.png)
 
+One toolbar click switches the whole UI — window title, buttons, column headers, log lines, error
+explanations — between Chinese and English, live:
+
+![English UI](docs/screenshot-main-en.png)
+
 ## Configuration
 
 Every field maps 1:1 to the dialog. See [`config.example.json`](config.example.json).
@@ -126,7 +132,10 @@ Every field maps 1:1 to the dialog. See [`config.example.json`](config.example.j
 | `skip_perm` | Skip the CLI's permission prompts | `true` | see warning |
 | `err_patterns` | Extra case-insensitive regexes that also trigger a resume | `[]` | valid regex |
 
-Global: `auto_restore` (restore last run on launch, default off), `notify` (desktop toasts, default on).
+Global: `auto_restore` (restore last run on launch, default off), `notify` (desktop toasts, default on),
+`lang` (UI language, `zh` / `en`, default `zh`), `resume_zh` / `resume_en` (the phrase sent to the CLI
+on each resume — one per language, applied by the current UI language, default `继续` / `"continue"`,
+empty restores the default). Editable from the toolbar's **Resume phrase…** dialog.
 
 > [!WARNING]
 > `skip_perm` maps to `claude --dangerously-skip-permissions` /
@@ -164,9 +173,13 @@ Two more things worth knowing:
   so you can tell which happened.
 
 > [!NOTE]
-> The UI and log output are in Chinese. The code, config keys and this README are English-friendly;
-> the labels are not yet localized. Log tag glossary: `[执行]` resume · `[重发]` CLI's internal retry ·
-> `[进展]` progress · `[等待]` backoff wait · `[完成]` run finished · `[限速]` rate-limit hit.
+> The UI and log output are bilingual — the **EN** / **中文** toolbar button switches everything live
+> (title, buttons, columns, log lines, error explanations), and the choice is persisted in
+> `config.json`. The phrase the watchdog types on resume is configurable per language (**Resume
+> phrase…**, default `继续` / `"continue"`). Log tag glossary (Chinese / English): `[执行]`/`[Exec]`
+> resume · `[重发]`/`[Retry]` CLI's internal retry · `[进展]`/`[Progress]` progress ·
+> `[等待]`/`[Wait]` backoff wait · `[完成]`/`[Done]` run finished · `[限速]`/`[Rate limit]`
+> rate-limit hit.
 
 ## Stuck detection, precisely
 
@@ -215,15 +228,16 @@ Stated plainly, because you'll hit them:
 
 ```bat
 python -m py_compile watchdog_app.pyw     :: syntax check
-python watchdog_app.pyw --selftest        :: build the UI, auto-exit after 1.5s
+python watchdog_app.pyw --selftest        :: build the UI, toggle both languages, auto-exit after ~2s
 ```
 
-~2,200 lines, four layers: utilities / `Watchdog` (one instance per monitor, daemon thread) /
+~2,600 lines, four layers: utilities / `Watchdog` (one instance per monitor, daemon thread) /
 `MonitorDialog` / `App` (main window). Worker threads hand logs to the tkinter thread through a queue
 drained by `after(200ms)`. Single-instance guard binds `127.0.0.1:47812` (override with
-`WATCHDOG_PORT`).
+`WATCHDOG_PORT`). Every user-visible string goes through `tr(中文, English)`; switching languages
+writes the choice to disk and rebuilds the UI tree in place (`_rebuild_ui`).
 
-Deeper notes — architecture, the v3.1→v3.6 changelog, and the measured facts that shaped the design —
+Deeper notes — architecture, the v3.1→v3.7 changelog, and the measured facts that shaped the design —
 are in [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) (Chinese).
 
 ## License
