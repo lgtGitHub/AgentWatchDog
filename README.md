@@ -114,13 +114,14 @@ explanations — between English and Chinese, live:
 
 ## Session discovery
 
-**Sessions…** in the toolbar scans every project under `~/.claude/projects` — all session files,
+**Sessions** in the toolbar scans every project under `~/.claude/projects` — all session files,
 not just the monitored ones. Each row shows the real project path (recovered from the session's
-own `cwd`), the session id, its last write time, and the tokens that session has consumed so far:
-`input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens` + `output_tokens` summed
-across every assistant message, shown in units of 10k with one decimal. The scan runs in a
+own `cwd`), a **brief** (the session's first user prompt), the session id, its last write time,
+and its token usage split four ways: **input** and **output**, with input further split into
+**cache hits** (tokens served from the cache) and **misses** (fresh input + cache writes). Figures
+sum every assistant message's `usage`, in units of 10k with one decimal. The scan runs in a
 background thread, so the window never freezes; click a column header to sort. Double-click a row
-(or **To monitor…**) to turn that session into a watch-mode monitor with the session pinned.
+(or **To monitor**) to turn that session into a watch-mode monitor with the session pinned.
 
 ![Session discovery](docs/screenshot-sessions-en.png)
 
@@ -147,7 +148,7 @@ Every field maps 1:1 to the dialog. See [`config.example.json`](config.example.j
 Global: `auto_restore` (restore last run on launch, default off), `notify` (desktop toasts, default on),
 `lang` (UI language, `zh` / `en`, default `zh`), `resume_zh` / `resume_en` (the phrase sent to the CLI
 on each resume — one per language, applied by the current UI language, default `继续` / `"continue"`,
-empty restores the default). Editable from the **Resume phrase…** button inside the add/edit
+empty restores the default). Editable from the **Resume phrase** button inside the add/edit
 monitor dialog.
 
 > [!WARNING]
@@ -189,7 +190,7 @@ Two more things worth knowing:
 > The UI and log output are bilingual — the **EN** / **中文** toolbar button switches everything live
 > (title, buttons, columns, log lines, error explanations), and the choice is persisted in
 > `config.json`. The phrase the watchdog types on resume is configurable per language (**Resume
-> phrase…**, default `继续` / `"continue"`). Log tag glossary (Chinese / English): `[执行]`/`[Exec]`
+> phrase**, default `继续` / `"continue"`). Log tag glossary (Chinese / English): `[执行]`/`[Exec]`
 > resume · `[重发]`/`[Retry]` CLI's internal retry · `[进展]`/`[Progress]` progress ·
 > `[等待]`/`[Wait]` backoff wait · `[完成]`/`[Done]` run finished · `[限速]`/`[Rate limit]`
 > rate-limit hit.

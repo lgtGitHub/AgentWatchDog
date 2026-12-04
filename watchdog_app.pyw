@@ -23,6 +23,9 @@
 - v3.8：会话发现——扫 ~/.claude/projects 下所有项目的会话文件，统计每个会话累计消耗的
         token（assistant 消息 usage 四项相加，单位万，四舍五入保留 1 位小数），列头可排序，
         选中可一键转成盯会话监控项；「续跑语句」按钮从工具栏移入监控项编辑对话框
+- v3.9：会话发现细化——token 拆成 输入/输出/缓存命中/缓存未命中 四列（合计=输入+输出；
+        命中=读缓存，未命中=新输入+写缓存），新增「简介」列（取会话第一条用户输入），
+        底部合计按四项分列；全部按钮/菜单文案去掉结尾省略号
 """
 import os
 import re
@@ -46,7 +49,7 @@ CFG_PATH = os.path.join(APP_DIR, "config.json")
 ICON_PATH = os.path.join(APP_DIR, "watchdog.ico")
 ICON_PNG = os.path.join(APP_DIR, "watchdog.png")
 SINGLE_INSTANCE_PORT = int(os.environ.get("WATCHDOG_PORT", "47812"))
-VERSION = "3.8"
+VERSION = "3.9"
 
 RATE_RE = re.compile(
     r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota",
@@ -146,10 +149,12 @@ def list_claude_sessions(proj_dir, limit=30):
     return out
 
 
-def session_token_total(path):
-    """会话累计消耗的 token：把每条 assistant 消息 usage 里的四项相加。
-    只认 assistant 记录——对话里引用/回显过 usage 文本的行不会被误算进去。"""
-    tot = 0
+def session_token_usage(path):
+    """会话累计 token 用量，拆成 (输入, 输出, 命中, 未命中) 四项返回：
+    输入 = 新输入 + 写缓存 + 读缓存；输出 = output_tokens；
+    命中 = 读缓存（cache_read），未命中 = 新输入 + 写缓存（本回合没从缓存里白拿到的）。
+    合计 = 输入 + 输出。只认 assistant 记录——对话里引用/回显过 usage 文本的行不会被误算。"""
+    inp = out = hit = miss = 0
     try:
         with open(path, "rb") as fh:
             for raw in fh:
@@ -163,12 +168,49 @@ def session_token_total(path):
                     continue
                 u = (obj.get("message") or {}).get("usage")
                 if isinstance(u, dict):
-                    tot += sum(int(u.get(k) or 0) for k in
-                               ("input_tokens", "cache_creation_input_tokens",
-                                "cache_read_input_tokens", "output_tokens"))
+                    fresh = int(u.get("input_tokens") or 0)
+                    wr = int(u.get("cache_creation_input_tokens") or 0)
+                    rd = int(u.get("cache_read_input_tokens") or 0)
+                    inp += fresh + wr + rd
+                    miss += fresh + wr
+                    hit += rd
+                    out += int(u.get("output_tokens") or 0)
     except OSError:
         pass
-    return tot
+    return inp, out, hit, miss
+
+
+def session_brief(path, limit=80):
+    """会话内容简介：取第一条真实用户输入的文本。命令、系统提醒、Caveat 这类
+    非人话开头的行跳过找下一条；只看文件头部 512KB，取不到回退空串。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(524288)
+    except OSError:
+        return ""
+    for raw in head.split(b"\n"):
+        if b'"type":"user"' not in raw and b'"type": "user"' not in raw:
+            continue
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        if obj.get("type") != "user" or obj.get("isSidechain") or obj.get("isMeta"):
+            continue
+        msg = obj.get("message") or {}
+        content = msg.get("content")
+        texts = []
+        if isinstance(content, str):
+            texts = [content]
+        elif isinstance(content, list):
+            texts = [p.get("text") or "" for p in content
+                     if isinstance(p, dict) and p.get("type") == "text"]
+        for t in texts:
+            t = " ".join((t or "").split())
+            if not t or t[0] in "<[" or t.startswith("Caveat"):
+                continue
+            return clip_text(t, limit)
+    return ""
 
 
 def session_cwd(path):
@@ -1122,7 +1164,7 @@ class MonitorDialog(tk.Toplevel):
         self.ent_dir = self._entry(df, self.v_dir, width=38)
         self.ent_dir.grid(row=0, column=0, sticky="we")
         self.ent_dir.bind("<FocusOut>", lambda _e: self._refresh_sessions())
-        self._btn(df, tr("浏览…", "Browse…"), self._browse, kind="soft").grid(row=0, column=1, padx=(self.px(6), 0))
+        self._btn(df, tr("浏览", "Browse"), self._browse, kind="soft").grid(row=0, column=1, padx=(self.px(6), 0))
         self._btn(df, tr("刷新会话", "Refresh"), self._refresh_sessions, kind="ghost").grid(
             row=0, column=2, padx=(self.px(4), 0))
 
@@ -1199,7 +1241,7 @@ class MonitorDialog(tk.Toplevel):
         r += 1
         bf = tk.Frame(body, bg=C["card"])
         bf.grid(row=r, column=0, columnspan=3, sticky="we")
-        self._btn(bf, tr("续跑语句…", "Resume phrase…"), self._edit_phrase, kind="ghost").pack(side="left")
+        self._btn(bf, tr("续跑语句", "Resume phrase"), self._edit_phrase, kind="ghost").pack(side="left")
         self._btn(bf, tr("保存", "Save"), self._save, kind="primary", width=8).pack(side="right")
         self._btn(bf, tr("取消", "Cancel"), self.destroy, kind="ghost", width=6).pack(
             side="right", padx=(0, self.px(8)))
@@ -1531,21 +1573,34 @@ class PhraseDialog(tk.Toplevel):
 
 class SessionDiscoveryDialog(tk.Toplevel):
     """会话发现：扫 ~/.claude/projects 下所有项目的会话文件，统计每个会话累计
-    消耗的 token（单位万，四舍五入保留 1 位小数），列头可排序；
+    消耗的 token，拆成 输入/输出/缓存命中/缓存未命中 分列展示（单位万，四舍五入
+    保留 1 位小数），「简介」列取会话第一条用户输入；列头可排序；
     选中一个可一键转成「盯会话」监控项。不锁全局输入，可与主窗口并用。"""
 
     COLS = (
-        ("proj", 270, "w"),
-        ("session", 100, "center"),
-        ("mtime", 110, "center"),
-        ("tokens", 120, "center"),
+        ("proj", 170, "w"),
+        ("brief", 230, "w"),
+        ("session", 78, "center"),
+        ("mtime", 92, "center"),
+        ("tin", 68, "center"),
+        ("tout", 66, "center"),
+        ("hit", 64, "center"),
+        ("miss", 70, "center"),
+        ("tot", 68, "center"),
     )
     COL_TEXT = {
         "proj": ("项目", "Project"),
+        "brief": ("简介", "Brief"),
         "session": ("会话", "Session"),
         "mtime": ("最后写入", "Last write"),
-        "tokens": ("Token消耗(万)", "Tokens (10k)"),
+        "tin": ("输入", "Input"),
+        "tout": ("输出", "Output"),
+        "hit": ("命中", "Hit"),
+        "miss": ("未命中", "Miss"),
+        "tot": ("合计", "Total"),
     }
+    # usage 四元组 (输入, 输出, 命中, 未命中) 里各列取的下标
+    UKEY = {"tin": 0, "tout": 1, "hit": 2, "miss": 3}
 
     def __init__(self, parent):
         super().__init__(parent)
@@ -1563,20 +1618,24 @@ class SessionDiscoveryDialog(tk.Toplevel):
         self.rows = {}            # sid -> 会话记录
         self._sort = ("mtime", True)   # 默认按最后写入倒序（新的在前）
 
-        w, h = self.px(780), self.px(460)
+        w, h = self.px(940), self.px(480)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
-        self.minsize(self.px(560), self.px(320))
+        self.minsize(self.px(640), self.px(340))
 
         body = tk.Frame(self, bg=C["card"], padx=self.px(16), pady=self.px(14))
         body.pack(fill="both", expand=True)
-        tk.Label(body, text=tr("扫描 ~/.claude/projects 下所有项目的会话文件，统计每个会话累计消耗的 token"
-                               "（单位万，四舍五入保留 1 位小数）。双击一行或点「转为监控项」可接手盯住某个会话。",
+        tk.Label(body, text=tr("扫描 ~/.claude/projects 下所有项目的会话文件，统计每个会话累计消耗的 token："
+                               "合计 = 输入 + 输出；输入再拆成 缓存命中（读缓存）与 未命中（新输入 + 写缓存）。"
+                               "数字单位万、四舍五入保留 1 位小数；「简介」取该会话第一条用户输入。"
+                               "双击一行或点「转为监控项」可接手盯住某个会话。",
                                "Scans session files under ~/.claude/projects across all projects and sums "
-                               "the tokens each session consumed (unit 10k, rounded to 1 decimal). "
-                               "Double-click a session or use 'To monitor…' to start watching it."),
+                               "the tokens each session consumed: total = input + output; input further splits "
+                               "into cache hits (cache reads) and misses (fresh input + cache writes). "
+                               "Figures are in units of 10k, 1 decimal; 'Brief' shows the session's first "
+                               "user prompt. Double-click a session or use 'To monitor' to start watching it."),
                  bg=C["card"], fg=C["sub"], font=(self.font_ui[0], 8),
-                 anchor="w", justify="left", wraplength=self.px(700)).pack(
+                 anchor="w", justify="left", wraplength=self.px(860)).pack(
             fill="x", pady=(0, self.px(10)))
 
         tw = tk.Frame(body, bg=C["card"])
@@ -1587,7 +1646,7 @@ class SessionDiscoveryDialog(tk.Toplevel):
         for key, width, anchor in self.COLS:
             self.tree.heading(key, text=self._col_text(key), command=lambda c=key: self._sort_by(c))
             self.tree.column(key, width=self.px(width), minwidth=self.px(46),
-                             anchor=anchor, stretch=(key == "proj"))
+                             anchor=anchor, stretch=key in ("proj", "brief"))
         self.tree.tag_configure("even", background="#ffffff")
         self.tree.tag_configure("odd", background="#fafbfd")
         sb = ttk.Scrollbar(tw, orient="vertical", command=self.tree.yview, style="WD.Vertical.TScrollbar")
@@ -1601,7 +1660,7 @@ class SessionDiscoveryDialog(tk.Toplevel):
         self.lbl_status = tk.Label(foot, text=tr("扫描中…", "Scanning…"), bg=C["card"],
                                    fg=C["sub"], font=(self.font_ui[0], 8), anchor="w")
         self.lbl_status.pack(side="left", fill="x", expand=True)
-        self._btn(foot, tr("转为监控项…", "To monitor…"), self._to_monitor, "primary").pack(
+        self._btn(foot, tr("转为监控项", "To monitor"), self._to_monitor, "primary").pack(
             side="right", padx=(self.px(6), 0))
         self._btn(foot, tr("刷新", "Refresh"), self._rescan, "ghost").pack(side="right")
         self._btn(foot, tr("关闭", "Close"), self.destroy, "ghost").pack(side="right")
@@ -1666,12 +1725,15 @@ class SessionDiscoveryDialog(tk.Toplevel):
         for done, (f, mt) in enumerate(files, 1):
             if gen != self._gen:
                 return
+            usage = session_token_usage(f)
             rec = {
                 "proj": os.path.basename(os.path.dirname(f)),
                 "cwd": session_cwd(f),
                 "sid": os.path.splitext(os.path.basename(f))[0],
                 "mtime": mt,
-                "tokens": session_token_total(f),
+                "usage": usage,
+                "tokens": usage[0] + usage[1],
+                "brief": session_brief(f),
             }
             with self._q_lock:
                 self._q.append((done, total, rec))
@@ -1694,10 +1756,17 @@ class SessionDiscoveryDialog(tk.Toplevel):
                                                f"Scanning {done}/{total} …"))
             if self._done:
                 n = len(self.rows)
-                tot = sum(r["tokens"] for r in self.rows.values())
+                tin = sum(r["usage"][0] for r in self.rows.values())
+                tout = sum(r["usage"][1] for r in self.rows.values())
+                hit = sum(r["usage"][2] for r in self.rows.values())
+                miss = sum(r["usage"][3] for r in self.rows.values())
                 self.lbl_status.config(text=tr(
-                    f"共 {n} 个会话 · Token 合计 {fmt_wan(tot)} 万（单位万，四舍五入保留 1 位小数）",
-                    f"{n} sessions · {fmt_wan(tot)} ×10k tokens in total (unit 10k, 1 decimal)"))
+                    f"共 {n} 个会话 · 合计 {fmt_wan(tin + tout)} 万"
+                    f"（输入 {fmt_wan(tin)} · 输出 {fmt_wan(tout)} · "
+                    f"命中 {fmt_wan(hit)} · 未命中 {fmt_wan(miss)}）",
+                    f"{n} sessions · total {fmt_wan(tin + tout)} ×10k "
+                    f"(input {fmt_wan(tin)} · output {fmt_wan(tout)} · "
+                    f"hit {fmt_wan(hit)} · miss {fmt_wan(miss)})"))
         except tk.TclError:
             return
         self.after(150, self._drain)
@@ -1719,15 +1788,22 @@ class SessionDiscoveryDialog(tk.Toplevel):
     def _row_vals(self, r):
         proj = short_path(r["cwd"]) if r["cwd"] else r["proj"]
         mt = datetime.datetime.fromtimestamp(r["mtime"]).strftime("%m-%d %H:%M")
-        return (proj, r["sid"][:8] + "…", mt, fmt_wan(r["tokens"]))
+        tin, tout, hit, miss = r["usage"]
+        return (proj, r["brief"], r["sid"][:8] + "…", mt,
+                fmt_wan(tin), fmt_wan(tout), fmt_wan(hit), fmt_wan(miss),
+                fmt_wan(r["tokens"]))
 
     def _row_key(self, r):
         k = self._sort[0]
         if k == "proj":
             return (r["cwd"] or r["proj"]).lower()
+        if k == "brief":
+            return r["brief"].lower()
         if k == "session":
             return r["sid"]
-        if k == "tokens":
+        if k in self.UKEY:
+            return r["usage"][self.UKEY[k]]
+        if k == "tot":
             return r["tokens"]
         return r["mtime"]
 
@@ -2097,7 +2173,7 @@ class App(tk.Tk):
         self._btn(row, tr("全部停止", "Stop all"), self._stop_all, "soft").pack(side="left", padx=self.px(2))
         # 语言切换：中文界面显示 EN、英文界面显示 中文
         self._btn(row, tr("EN", "中文"), self._switch_lang, "soft").pack(side="left", padx=(self.px(2), 0))
-        self._btn(row, tr("会话发现…", "Sessions…"), self._open_sessions, "ghost").pack(
+        self._btn(row, tr("会话发现", "Sessions"), self._open_sessions, "ghost").pack(
             side="right", padx=(self.px(4), 0))
         self._btn(row, tr("打开日志目录", "Open logs"), self._open_logs, "ghost").pack(
             side="right", padx=(self.px(4), 0))
@@ -2608,8 +2684,8 @@ class App(tk.Tk):
         menu.add_command(label=tr("▶  启动", "▶  Start"), command=self._start_sel)
         menu.add_command(label=tr("■  停止", "■  Stop"), command=self._stop_sel)
         menu.add_separator()
-        menu.add_command(label=tr("编辑…", "Edit…"), command=self._edit)
-        menu.add_command(label=tr("复制为新监控…", "Duplicate as new…"), command=self._duplicate)
+        menu.add_command(label=tr("编辑", "Edit"), command=self._edit)
+        menu.add_command(label=tr("复制为新监控", "Duplicate as new"), command=self._duplicate)
         menu.add_command(label=tr("打开项目目录", "Open project dir"), command=self._open_proj)
         menu.add_separator()
         menu.add_command(label=tr("删除", "Delete"), command=self._delete)
