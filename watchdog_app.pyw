@@ -20,6 +20,9 @@
 - v3.7：中英双语——工具栏一键切换语言，界面/按钮/日志/弹窗全部跟随（切换即整树重建 UI）；
         续跑语句可自定义：中文版默认「继续」、英文版默认 "continue"，中英文各存一条，
         运行时按当前语言取用；语言与语句均写入 config.json
+- v3.8：会话发现——扫 ~/.claude/projects 下所有项目的会话文件，统计每个会话累计消耗的
+        token（assistant 消息 usage 四项相加，单位万，四舍五入保留 1 位小数），列头可排序，
+        选中可一键转成盯会话监控项；「续跑语句」按钮从工具栏移入监控项编辑对话框
 """
 import os
 import re
@@ -43,7 +46,7 @@ CFG_PATH = os.path.join(APP_DIR, "config.json")
 ICON_PATH = os.path.join(APP_DIR, "watchdog.ico")
 ICON_PNG = os.path.join(APP_DIR, "watchdog.png")
 SINGLE_INSTANCE_PORT = int(os.environ.get("WATCHDOG_PORT", "47812"))
-VERSION = "3.7"
+VERSION = "3.8"
 
 RATE_RE = re.compile(
     r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota",
@@ -141,6 +144,54 @@ def list_claude_sessions(proj_dir, limit=30):
         mt = datetime.datetime.fromtimestamp(os.path.getmtime(f)).strftime("%m-%d %H:%M")
         out.append((sid, mt, os.path.getsize(f) // 1024))
     return out
+
+
+def session_token_total(path):
+    """会话累计消耗的 token：把每条 assistant 消息 usage 里的四项相加。
+    只认 assistant 记录——对话里引用/回显过 usage 文本的行不会被误算进去。"""
+    tot = 0
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:
+                if b'"usage"' not in raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                except ValueError:
+                    continue
+                if obj.get("type") != "assistant" or obj.get("isApiErrorMessage"):
+                    continue
+                u = (obj.get("message") or {}).get("usage")
+                if isinstance(u, dict):
+                    tot += sum(int(u.get(k) or 0) for k in
+                               ("input_tokens", "cache_creation_input_tokens",
+                                "cache_read_input_tokens", "output_tokens"))
+    except OSError:
+        pass
+    return tot
+
+
+def session_cwd(path):
+    """从会话文件头部读 cwd 字段，把编码目录名还原成真实项目路径；读不到返回空串。"""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(262144)
+    except OSError:
+        return ""
+    for raw in head.split(b"\n"):
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            continue
+        cwd = obj.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            return cwd
+    return ""
+
+
+def fmt_wan(n):
+    """token 数换算成万并四舍五入保留 1 位小数：1821253 -> '182.1'"""
+    return f"{int(n / 1000 + 0.5) / 10:.1f}"
 
 
 # 会话文件尾部会追加这些"记账"记录，它们不是对话内容，却常常写在报错之后。
@@ -1014,6 +1065,7 @@ class MonitorDialog(tk.Toplevel):
         self.cfg_in = dict(cfg)
         self._session_ids = []
         self._session_key = None
+        self.app = parent
         self.s = getattr(parent, "s", 1.0)
         self.font_ui = getattr(parent, "font_ui", ("Segoe UI", 9))
 
@@ -1147,7 +1199,7 @@ class MonitorDialog(tk.Toplevel):
         r += 1
         bf = tk.Frame(body, bg=C["card"])
         bf.grid(row=r, column=0, columnspan=3, sticky="we")
-        tk.Label(bf, text="", bg=C["card"]).pack(side="left")
+        self._btn(bf, tr("续跑语句…", "Resume phrase…"), self._edit_phrase, kind="ghost").pack(side="left")
         self._btn(bf, tr("保存", "Save"), self._save, kind="primary", width=8).pack(side="right")
         self._btn(bf, tr("取消", "Cancel"), self.destroy, kind="ghost", width=6).pack(
             side="right", padx=(0, self.px(8)))
@@ -1296,6 +1348,14 @@ class MonitorDialog(tk.Toplevel):
         else:
             self.lbl_cli.config(text=tr("✕ 未找到命令", "✕ command not found"), fg=C["red"])
 
+    def _edit_phrase(self):
+        """续跑语句是全局设置（不随单个监控项存），入口放在本对话框里；
+        PhraseDialog 关掉后要恢复本框的独占输入（grab）。"""
+        dlg = PhraseDialog(self, app=self.app)
+        self.wait_window(dlg)
+        self.grab_set()
+        self.focus_set()
+
     def _save(self):
         proj = self.v_dir.get().strip()
         if not proj or not os.path.isdir(proj):
@@ -1379,14 +1439,14 @@ class MonitorDialog(tk.Toplevel):
 class PhraseDialog(tk.Toplevel):
     """续跑语句设置：中英文各存一条，运行时按当前语言取用；留空恢复默认"""
 
-    def __init__(self, parent):
+    def __init__(self, parent, app=None):
         super().__init__(parent)
         self.title(tr("续跑语句", "Resume phrase"))
         self.configure(bg=C["card"])
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
-        self.app = parent
+        self.app = app or parent
         self.s = getattr(parent, "s", 1.0)
         self.font_ui = getattr(parent, "font_ui", ("Segoe UI", 9))
         self.v_zh = tk.StringVar(value=PREFS.get("resume_zh", "继续"))
@@ -1464,6 +1524,260 @@ class PhraseDialog(tk.Toplevel):
         self.app.log("", tr("界面", "ui"),
                      tr(f"续跑语句已保存：中文「{zh}」· 英文 \"{en}\"",
                         f"Resume phrase saved: Chinese \"{zh}\" · English \"{en}\""), "ok")
+        self.destroy()
+
+
+# ---------------- 会话发现 ----------------
+
+class SessionDiscoveryDialog(tk.Toplevel):
+    """会话发现：扫 ~/.claude/projects 下所有项目的会话文件，统计每个会话累计
+    消耗的 token（单位万，四舍五入保留 1 位小数），列头可排序；
+    选中一个可一键转成「盯会话」监控项。不锁全局输入，可与主窗口并用。"""
+
+    COLS = (
+        ("proj", 270, "w"),
+        ("session", 100, "center"),
+        ("mtime", 110, "center"),
+        ("tokens", 120, "center"),
+    )
+    COL_TEXT = {
+        "proj": ("项目", "Project"),
+        "session": ("会话", "Session"),
+        "mtime": ("最后写入", "Last write"),
+        "tokens": ("Token消耗(万)", "Tokens (10k)"),
+    }
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title(tr("会话发现", "Session discovery"))
+        self.configure(bg=C["card"])
+        self.resizable(True, True)
+        self.transient(parent)
+        self.app = parent
+        self.s = getattr(parent, "s", 1.0)
+        self.font_ui = getattr(parent, "font_ui", ("Segoe UI", 9))
+        self._gen = 0             # 扫描代号：关窗/重扫后，旧扫描线程据此自杀
+        self._q = []              # 扫描线程 -> UI 的行队列；None 表示扫描结束
+        self._q_lock = threading.Lock()
+        self._done = False
+        self.rows = {}            # sid -> 会话记录
+        self._sort = ("mtime", True)   # 默认按最后写入倒序（新的在前）
+
+        w, h = self.px(780), self.px(460)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 3)}")
+        self.minsize(self.px(560), self.px(320))
+
+        body = tk.Frame(self, bg=C["card"], padx=self.px(16), pady=self.px(14))
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text=tr("扫描 ~/.claude/projects 下所有项目的会话文件，统计每个会话累计消耗的 token"
+                               "（单位万，四舍五入保留 1 位小数）。双击一行或点「转为监控项」可接手盯住某个会话。",
+                               "Scans session files under ~/.claude/projects across all projects and sums "
+                               "the tokens each session consumed (unit 10k, rounded to 1 decimal). "
+                               "Double-click a session or use 'To monitor…' to start watching it."),
+                 bg=C["card"], fg=C["sub"], font=(self.font_ui[0], 8),
+                 anchor="w", justify="left", wraplength=self.px(700)).pack(
+            fill="x", pady=(0, self.px(10)))
+
+        tw = tk.Frame(body, bg=C["card"])
+        tw.pack(fill="both", expand=True)
+        cols = [c[0] for c in self.COLS]
+        self.tree = ttk.Treeview(tw, columns=cols, show="headings", selectmode="browse",
+                                 style="WD.Treeview")
+        for key, width, anchor in self.COLS:
+            self.tree.heading(key, text=self._col_text(key), command=lambda c=key: self._sort_by(c))
+            self.tree.column(key, width=self.px(width), minwidth=self.px(46),
+                             anchor=anchor, stretch=(key == "proj"))
+        self.tree.tag_configure("even", background="#ffffff")
+        self.tree.tag_configure("odd", background="#fafbfd")
+        sb = ttk.Scrollbar(tw, orient="vertical", command=self.tree.yview, style="WD.Vertical.TScrollbar")
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", lambda _e: self._to_monitor())
+
+        foot = tk.Frame(body, bg=C["card"])
+        foot.pack(fill="x", pady=(self.px(10), 0))
+        self.lbl_status = tk.Label(foot, text=tr("扫描中…", "Scanning…"), bg=C["card"],
+                                   fg=C["sub"], font=(self.font_ui[0], 8), anchor="w")
+        self.lbl_status.pack(side="left", fill="x", expand=True)
+        self._btn(foot, tr("转为监控项…", "To monitor…"), self._to_monitor, "primary").pack(
+            side="right", padx=(self.px(6), 0))
+        self._btn(foot, tr("刷新", "Refresh"), self._rescan, "ghost").pack(side="right")
+        self._btn(foot, tr("关闭", "Close"), self.destroy, "ghost").pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._rescan()
+        self.after(150, self._drain)
+
+    # ---- 小工具（与 MonitorDialog 同款外观） ----
+    def px(self, n):
+        return max(1, int(round(n * self.s)))
+
+    def _col_text(self, key):
+        return tr(*self.COL_TEXT[key])
+
+    def _btn(self, parent, text, cmd, kind="soft", width=None):
+        style = {
+            "primary": (C["accent"], "white", C["accent_dark"]),
+            "soft": (C["chip"], C["text"], C["chip_hover"]),
+            "ghost": (C["card"], C["sub"], C["chip"]),
+        }[kind]
+        b = tk.Button(parent, text=text, command=cmd, font=(self.font_ui[0], 9),
+                      bg=style[0], fg=style[1], activebackground=style[2], activeforeground=style[1],
+                      relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                      padx=self.px(10), pady=self.px(4))
+        if width:
+            b.config(width=width)
+        b.bind("<Enter>", lambda _e, w=b, c=style[2]: w.config(bg=c))
+        b.bind("<Leave>", lambda _e, w=b, c=style[0]: w.config(bg=c))
+        return b
+
+    # ---- 扫描 ----
+    def _rescan(self):
+        """清空重扫：扫描在后台线程跑，界面只管排队收行，不卡窗口"""
+        self._gen += 1
+        self._done = False
+        with self._q_lock:
+            self._q = []
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        self.rows = {}
+        self.lbl_status.config(text=tr("扫描中…", "Scanning…"))
+        threading.Thread(target=self._scan_worker, args=(self._gen,), daemon=True).start()
+
+    def _scan_worker(self, gen):
+        root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+        files = []
+        try:
+            for enc in os.listdir(root):
+                d = os.path.join(root, enc)
+                if not os.path.isdir(d):
+                    continue
+                for f in glob.glob(os.path.join(d, "*.jsonl")):
+                    try:
+                        files.append((f, os.path.getmtime(f)))
+                    except OSError:
+                        pass
+        except OSError:
+            files = []
+        files.sort(key=lambda x: x[1], reverse=True)   # 新的先算、先上屏
+        total = len(files)
+        for done, (f, mt) in enumerate(files, 1):
+            if gen != self._gen:
+                return
+            rec = {
+                "proj": os.path.basename(os.path.dirname(f)),
+                "cwd": session_cwd(f),
+                "sid": os.path.splitext(os.path.basename(f))[0],
+                "mtime": mt,
+                "tokens": session_token_total(f),
+            }
+            with self._q_lock:
+                self._q.append((done, total, rec))
+        with self._q_lock:
+            self._q.append(None)      # 扫描结束标记
+
+    def _drain(self):
+        if not self.winfo_exists():
+            return
+        try:
+            with self._q_lock:
+                items, self._q = self._q[:], []
+            for it in items:
+                if it is None:
+                    self._done = True
+                    continue
+                done, total, rec = it
+                self._apply_row(rec)
+                self.lbl_status.config(text=tr(f"扫描中 {done}/{total} …",
+                                               f"Scanning {done}/{total} …"))
+            if self._done:
+                n = len(self.rows)
+                tot = sum(r["tokens"] for r in self.rows.values())
+                self.lbl_status.config(text=tr(
+                    f"共 {n} 个会话 · Token 合计 {fmt_wan(tot)} 万（单位万，四舍五入保留 1 位小数）",
+                    f"{n} sessions · {fmt_wan(tot)} ×10k tokens in total (unit 10k, 1 decimal)"))
+        except tk.TclError:
+            return
+        self.after(150, self._drain)
+
+    def _apply_row(self, rec):
+        if rec["sid"] in self.rows:
+            return
+        self.rows[rec["sid"]] = rec
+        if self._sort != ("mtime", True):       # 用户改过排序：整体重排一遍
+            self._render_all()
+            return
+        try:
+            self.tree.insert("", "end", iid=rec["sid"], values=self._row_vals(rec),
+                             tags=("even" if len(self.rows) % 2 else "odd",))
+        except tk.TclError:
+            pass
+
+    # ---- 列表 ----
+    def _row_vals(self, r):
+        proj = short_path(r["cwd"]) if r["cwd"] else r["proj"]
+        mt = datetime.datetime.fromtimestamp(r["mtime"]).strftime("%m-%d %H:%M")
+        return (proj, r["sid"][:8] + "…", mt, fmt_wan(r["tokens"]))
+
+    def _row_key(self, r):
+        k = self._sort[0]
+        if k == "proj":
+            return (r["cwd"] or r["proj"]).lower()
+        if k == "session":
+            return r["sid"]
+        if k == "tokens":
+            return r["tokens"]
+        return r["mtime"]
+
+    def _sort_by(self, col):
+        self._sort = (col, not self._sort[1]) if self._sort[0] == col else (col, False)
+        for key, _w, _a in self.COLS:
+            arrow = ""
+            if self._sort[0] == key:
+                arrow = " ▲" if not self._sort[1] else " ▼"
+            self.tree.heading(key, text=self._col_text(key) + arrow)
+        self._render_all()
+
+    def _render_all(self):
+        sel = self.tree.selection()
+        for iid in self.tree.get_children():
+            self.tree.delete(iid)
+        rows = sorted(self.rows.values(), key=self._row_key, reverse=self._sort[1])
+        for idx, r in enumerate(rows):
+            try:
+                self.tree.insert("", "end", iid=r["sid"], values=self._row_vals(r),
+                                 tags=("odd" if idx % 2 else "even",))
+            except tk.TclError:
+                pass
+        for iid in sel:
+            if self.tree.exists(iid):
+                self.tree.selection_set(iid)
+                break
+
+    # ---- 动作 ----
+    def _to_monitor(self):
+        sel = self.tree.selection()
+        if not sel:
+            self.app.log("", tr("界面", "ui"),
+                         tr("请先选中一个会话", "Select a session first"), "warn")
+            return
+        r = self.rows.get(sel[0])
+        if not r:
+            return
+        proj = r["cwd"]
+        if not proj or not os.path.isdir(proj):
+            self.app.log("", tr("界面", "ui"),
+                         tr(f"读不到该会话的真实项目目录（cwd），请手动创建监控项：{r['proj']}",
+                            f"Can't resolve this session's real project dir (cwd); create the monitor "
+                            f"manually: {r['proj']}"), "warn")
+            return
+        cfg = default_monitor(proj_dir=proj, mode="watch", session_id=r["sid"])
+        MonitorDialog(self.app, cfg, self.app._on_save_monitor, is_new=True)
+
+    def _on_close(self):
+        self._gen += 1     # 让后台扫描线程尽快停
         self.destroy()
 
 
@@ -1783,7 +2097,7 @@ class App(tk.Tk):
         self._btn(row, tr("全部停止", "Stop all"), self._stop_all, "soft").pack(side="left", padx=self.px(2))
         # 语言切换：中文界面显示 EN、英文界面显示 中文
         self._btn(row, tr("EN", "中文"), self._switch_lang, "soft").pack(side="left", padx=(self.px(2), 0))
-        self._btn(row, tr("续跑语句…", "Resume phrase…"), self._edit_phrase, "ghost").pack(
+        self._btn(row, tr("会话发现…", "Sessions…"), self._open_sessions, "ghost").pack(
             side="right", padx=(self.px(4), 0))
         self._btn(row, tr("打开日志目录", "Open logs"), self._open_logs, "ghost").pack(
             side="right", padx=(self.px(4), 0))
@@ -2133,8 +2447,8 @@ class App(tk.Tk):
             self.tree.selection_set(first)
             self._update_actions()
 
-    def _edit_phrase(self):
-        PhraseDialog(self)
+    def _open_sessions(self):
+        SessionDiscoveryDialog(self)
 
     def _selected_ids(self):
         return list(self.tree.selection())
@@ -2600,8 +2914,10 @@ def selftest():
     app.log("", tr("自检", "selftest"), tr("UI 构建成功（中文）", "UI built OK (Chinese)"), "ok")
     dlg = MonitorDialog(app, default_monitor(proj_dir=APP_DIR), lambda _c: None, is_new=True)
     phr = PhraseDialog(app)
+    disc = SessionDiscoveryDialog(app)
     app.after(500, dlg.destroy)
     app.after(500, phr.destroy)
+    app.after(500, disc._on_close)
     # 双语重建链路：切英文 → 记英文日志 → 切回中文
     app.after(700, app._switch_lang)
     app.after(900, lambda: app.log("", "selftest", "UI rebuilt in English", "ok"))

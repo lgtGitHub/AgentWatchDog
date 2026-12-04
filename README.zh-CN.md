@@ -105,6 +105,17 @@ pythonw watchdog_app.pyw
 
 ![英文界面](docs/screenshot-main-en.png)
 
+## 会话发现
+
+工具栏的「会话发现…」扫描 `~/.claude/projects` 下所有项目的全部会话文件——不只监控中的。
+每行显示真实项目路径（从会话自己的 `cwd` 还原）、会话号、最后写入时间，以及该会话累计
+消耗的 token：全部 assistant 消息 `usage` 的 `input_tokens` / `cache_creation_input_tokens` /
+`cache_read_input_tokens` / `output_tokens` 四项求和，单位万、四舍五入保留 1 位小数。扫描在
+后台线程跑，窗口不卡；点列头排序。双击一行（或点「转为监控项…」）可把该会话一键转成
+锁定会话的盯会话监控项。
+
+![会话发现](docs/screenshot-sessions.png)
+
 ## 配置项
 
 界面字段一一对应，示例见 [`config.example.json`](config.example.json)。
@@ -127,7 +138,8 @@ pythonw watchdog_app.pyw
 
 全局：`auto_restore`（启动时恢复上次运行，默认关）、`notify`（事件气泡，默认开）、`lang`（界面语言
 `zh` / `en`，默认 `zh`）、`resume_zh` / `resume_en`（续跑语句——每次续跑发给 CLI 的那句话，中英文各存一条、
-按当前界面语言取用，默认「继续」 / `"continue"`，留空恢复默认；工具栏「续跑语句…」可编辑）。
+按当前界面语言取用，默认「继续」 / `"continue"`，留空恢复默认；监控项编辑对话框左下的
+「续跑语句…」可编辑）。
 
 > [!WARNING]
 > `skip_perm` 对应 `claude --dangerously-skip-permissions` /

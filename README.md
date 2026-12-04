@@ -112,6 +112,18 @@ explanations — between Chinese and English, live:
 
 ![English UI](docs/screenshot-main-en.png)
 
+## Session discovery
+
+**Sessions…** in the toolbar scans every project under `~/.claude/projects` — all session files,
+not just the monitored ones. Each row shows the real project path (recovered from the session's
+own `cwd`), the session id, its last write time, and the tokens that session has consumed so far:
+`input_tokens` + `cache_creation_input_tokens` + `cache_read_input_tokens` + `output_tokens` summed
+across every assistant message, shown in units of 10k with one decimal. The scan runs in a
+background thread, so the window never freezes; click a column header to sort. Double-click a row
+(or **To monitor…**) to turn that session into a watch-mode monitor with the session pinned.
+
+![Session discovery](docs/screenshot-sessions.png)
+
 ## Configuration
 
 Every field maps 1:1 to the dialog. See [`config.example.json`](config.example.json).
@@ -135,7 +147,8 @@ Every field maps 1:1 to the dialog. See [`config.example.json`](config.example.j
 Global: `auto_restore` (restore last run on launch, default off), `notify` (desktop toasts, default on),
 `lang` (UI language, `zh` / `en`, default `zh`), `resume_zh` / `resume_en` (the phrase sent to the CLI
 on each resume — one per language, applied by the current UI language, default `继续` / `"continue"`,
-empty restores the default). Editable from the toolbar's **Resume phrase…** dialog.
+empty restores the default). Editable from the **Resume phrase…** button inside the add/edit
+monitor dialog.
 
 > [!WARNING]
 > `skip_perm` maps to `claude --dangerously-skip-permissions` /
