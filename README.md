@@ -16,7 +16,7 @@
 
 *A real run: hit 429, resumed 3/30, made progress, got limited again, scheduled retry 4/30 for 8 minutes later.*
 
-![Run log](docs/screenshot-run.png)
+![Run log](docs/screenshot-run-en.png)
 
 ---
 
@@ -103,14 +103,14 @@ session you're actively typing into.
 | Resumes after | any retryable error | dead session (last record is `api_error`) |
 | Risk of double-writing a session | none | guarded by the quiet-period threshold |
 
-![Monitor dialog](docs/screenshot-dialog.png)
+![Monitor dialog](docs/screenshot-dialog-en.png)
 
-![Main window: one row per task, start/stop independently](docs/screenshot-main.png)
+![Main window: one row per task, start/stop independently](docs/screenshot-main-en.png)
 
 One toolbar click switches the whole UI — window title, buttons, column headers, log lines, error
-explanations — between Chinese and English, live:
+explanations — between English and Chinese, live:
 
-![English UI](docs/screenshot-main-en.png)
+![Chinese UI — same window, one click away](docs/screenshot-main.png)
 
 ## Session discovery
 
@@ -122,7 +122,7 @@ across every assistant message, shown in units of 10k with one decimal. The scan
 background thread, so the window never freezes; click a column header to sort. Double-click a row
 (or **To monitor…**) to turn that session into a watch-mode monitor with the session pinned.
 
-![Session discovery](docs/screenshot-sessions.png)
+![Session discovery](docs/screenshot-sessions-en.png)
 
 ## Configuration
 
