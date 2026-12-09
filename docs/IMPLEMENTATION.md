@@ -1,6 +1,6 @@
 # 看门狗 — 实现说明
 
-> 当前版本 v3.9（2026-12-04）。应用对外名称已简化为「看门狗」（原「AI 编程助手看门狗」）。
+> 当前版本 v4.0（2026-12-09）。应用对外名称已简化为「看门狗」（原「AI 编程助手看门狗」）。
 > v3.1 修复"目标会话下拉只有一个选项"；v3.2 重构界面并修复一批逻辑缺陷；
 > v3.3 改造日志（运行期实时进度 + 人话措辞）；v3.4 分清"Claude 内部重发"与"看门狗发继续"，
 > 退避参数进界面，锁定会话改用 `--resume <id>` 精确续跑，气泡停留延长到 10 秒；
@@ -9,7 +9,48 @@
 > v3.7 中英双语界面（工具栏一键切换 + 整树重建）+ 自定义续跑语句（中文默认「继续」、英文默认 "continue"）。
 > v3.8 会话发现——扫全部会话 + 每会话 token 消耗统计（单位万，1 位小数），一键转盯会话监控项。
 > v3.9 会话发现细化——token 拆 输入/输出/缓存命中/未命中 分列 + 「简介」列（首条用户输入），按钮去省略号。
+> v4.0 接管判定改读 CLI 重试状态（retryAttempt/maxRetries/retryInMs）+ 支持 macOS / Linux。
 > 优化前请先读本文件末尾的"验证过的关键事实"，避免改坏实测可用的逻辑。
+
+## v4.0 更新摘要（重试状态判定 + 跨平台）
+
+**背景**：v3.5 引入的"接管静默门槛"是**猜测**——靠"文件多久没动"推断 CLI 还在不在重试。
+实测发现 CLI 每次内部重发都在会话文件里写明了状态（`retryAttempt` / `maxRetries` /
+`retryInMs` / `source`），这是确定信号。旧逻辑有两个方向的错误：
+① `stale=120` 时，文件恰好 120 秒没动就接管，可能撞进它的重试窗口（双进程同写）；
+② 更糟的是文件如果**早就静止**（比如隔夜会话 age 十几小时），`age > stale` 直接放行，
+哪怕它此刻正 attempt=7/10 在重试。
+
+**真实数据（17000+ 条 api_error 记录统计）**：
+
+| retryAttempt | retryInMs 实测 | 说明 |
+|---|---|---|
+| 1 | 500~625ms | 首轮快速重试 |
+| 2 | 1000~1250ms | |
+| 3 | 2000~2499ms | |
+| 4 | 4000~5000ms | |
+| 5 | 8001~9999ms | |
+| 6 | 16001~19984ms | |
+| 7~10 | **32007~39998ms** | 封顶约 36~40 秒 |
+
+`maxRetries` 恒为 10；`attempt=10` 之后会紧跟一条 `<synthetic>` 放弃消息（进程退出）。
+
+| # | 变更 | 说明 |
+|---|---|---|
+| 1 | `_sess_retry_state()` | 从 api_error 记录取 `(retryAttempt, maxRetries, retryInMs, source)`；非 api_error 返回 None |
+| 2 | `claude_stuck()` 返回四元组 | 第三个值是重试状态，第四个 `gave_up` 表示"已用尽重试并写出放弃消息"。最后一条是 `<synthetic>` 时要继续往前扫才能拿到状态——它自己不带重试字段 |
+| 3 | 判定优先级 | `attempt < maxRetries` → **绝不插手**（等 `retryInMs + 2s`）；`attempt >= maxRetries` 且无放弃消息 → 等 `retryInMs + 5s - age`；已写出放弃消息 → **立刻接管**；读不到状态 → 退回 `stale` 静默门槛 |
+| 4 | 首次退避抬升 | `_continue_loop(first_wait=)`：配置的 `backoff` 短于服务端 `retryInMs` 时抬到后者，避免续跑撞进重试窗口（实测第 7 次要等 36s，而 backoff 常配 30s）。只影响第一次 |
+| 5 | 界面文案 | 「接管静默(秒)」改名「兜底静默(秒)」——它现在只在读不到重试状态时生效 |
+| 6 | macOS / Linux 支持 | `find_cli` 不再写死 `.cmd`（Unix 是无扩展名 shim）；新增 `open_path()` 封装 `os.startfile` / `open` / `xdg-open`；进程树杀改 `start_new_session` + `killpg`；`encode_project` 兼容 Unix 路径；`claude_session_dir` 加前缀模糊匹配兜底；窗口图标非 Windows 走 PNG |
+
+**无新增配置项**；存量配置行为兼容：读不到重试状态时仍按 `stale` 走 v3.9 逻辑。
+
+**跨平台注意**：
+- 编码规则未在 Unix 上实机验证（`/home/u/p` → `-home-u-p`），所以 `claude_session_dir` 加了
+  兜底：精确目录不存在时，按 `rstrip("-")` 相等在 `~/.claude/projects` 下模糊匹配。
+- 进程组：Unix 下必须 `start_new_session=True` 才能用 `killpg` 杀整树，否则只杀到 shim。
+- `enable_dpi_awareness()` 早退 `os.name != "nt"`，无需改动；`AppUserModelID` 同理。
 
 ## v3.9 更新摘要（会话发现细化）
 
@@ -246,12 +287,15 @@ big.save("watchdog.ico", format="ICO",
 ```
 
 ## 运行环境约束
-- 必须用 `C:\Python314\pythonw.exe` 运行（3.14 带 tkinter；机器上 WorkBuddy 内置的
+- Windows：必须用 `C:\Python314\pythonw.exe` 运行（3.14 带 tkinter；机器上 WorkBuddy 内置的
   Python 3.13 没有 tkinter，`python` 命令默认解析到那套，注意别改错解释器）。
+- macOS / Linux：需系统自带 tkinter（macOS 用 `python3-tk`，Debian 系 `sudo apt install python3-tk`）。
 - pylnk3 已 pip 安装到 Python314（生成桌面快捷方式用，程序本身无第三方依赖）。
-- 目标 CLI：claude / codex 均为 npm 全局安装（`C:\Users\Administrator\AppData\Roaming\npm\*.cmd`）。
+- 目标 CLI：claude / codex 均为 npm 全局安装。Windows 上是
+  `C:\Users\Administrator\AppData\Roaming\npm\*.cmd`，macOS / Linux 上是同目录的无扩展名可执行文件。
 - 中文 Windows：`tasklist` 等输出为 GBK，需显式 `decode('gbk')`。
 - 环境变量 `WATCHDOG_PORT` 可改单实例端口（仅调试/并行测试用）。
+- 配置文件不跨平台共用：`proj_dir` 是绝对路径，各平台各配一份。
 
 ## 架构（单文件四层）
 1. **工具函数层**：CLI 定位（`find_cli` 优先 `.cmd` shim）、项目路径编码（`encode_project`）、
@@ -410,10 +454,30 @@ AUTH_RE = re.compile(r"\b401\b|Unauthorized|authentication|invalid.{0,20}key|for
   - `py_compile` + `--selftest` 通过（对话框含新「接管静默」参数渲染正常）
   - 桩测试注意：盯会话回归（桩替换 `_run_cli`）要把「接管静默」设为 0，否则桩刚写的
     文件 mtime 太新会被门槛挡住不触发——这是门槛的本意，不是回归失败
+- v4.0 依据与回归：
+  - 17000+ 条真实 api_error 统计：`maxRetries` 恒为 10；`retryInMs` 从 attempt 1 的
+    500ms 涨到 attempt 7~10 的 32~40 秒封顶（见上表）
+  - `attempt=10` 之后紧跟一条 `<synthetic>` + `isApiErrorMessage` 的放弃消息，
+    这条**不带**重试字段——所以 `claude_stuck` 必须在遇到它后继续往前扫才能拿到状态
+  - `attempt` 会回退（同一会话内 63 次）：每轮新请求都从 1 开始计数，
+    所以"下一轮巡检重算 hold"是安全的——它会一路涨到 10 然后被放弃消息收尾
+  - 6 项单元测试全过：还在重试(3/10) / 用尽无放弃消息 / 用尽+放弃消息 / 放弃消息但未用尽(5/10)
+    / 无重试字段（老 CLI）/ 正常会话；真实会话回归与 v3.9 一致
+  - 修正过一次实现错误：最初版本遇到 synthetic 就 return，导致 `retry` 恒为 None、
+    `gave_up` 恒为 False；改成"先找报错再继续往前找 api_error"后测试通过
+  - `py_compile` + `--selftest` 通过（「兜底静默」参数渲染正常）
+  - `_kill_tree` 在 Windows 回归：`taskkill /T /F` 正常终止子进程（returncode=1 即已杀）
+  - `_build_cmd` 五分支回归：claude 锁定/未锁/新任务、codex 续跑锁定 均与 v3.9 一致
+  - **未在 macOS / Linux 实机验证**：编码规则、进程组杀、图标需真机确认。
+    编码已加模糊匹配兜底，但若仍找不到会话目录，先 `ls ~/.claude/projects` 核对目录名
 
 ## 自测方法
 ```bat
 C:\Python314\python.exe -m py_compile C:\Users\Administrator\WatchdogApp\watchdog_app.pyw
 C:\Python314\python.exe C:\Users\Administrator\WatchdogApp\watchdog_app.pyw --selftest
+```
+macOS / Linux：
+```bash
+python3 -m py_compile watchdog_app.pyw && python3 watchdog_app.pyw --selftest
 ```
 `--selftest` 会构建主窗口 + 监控项对话框，1.5s 后自动退出并打印 `SELFTEST OK`。

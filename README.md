@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](#requirements)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#requirements)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#requirements)
 [![Single file](https://img.shields.io/badge/source-single%20file-orange.svg)](watchdog_app.pyw)
 
@@ -51,8 +51,10 @@ flowchart LR
 
 ## Requirements
 
-- **Windows 10 / 11** (uses `taskkill` / `tasklist` for process trees — see [Limitations](#limitations))
-- **Python 3.8+** with tkinter (included in the official Windows installer)
+- **Windows 10 / 11**, **macOS**, or **Linux**
+  - Windows uses `taskkill` for process trees; macOS/Linux use process groups (`killpg`) — see [Limitations](#limitations)
+- **Python 3.8+** with tkinter (included in the official Windows installer;
+  on macOS `brew install python-tk`, on Debian/Ubuntu `sudo apt install python3-tk`)
 - **Claude Code** and/or **Codex CLI**, installed globally:
 
 ```bash
@@ -139,7 +141,7 @@ Every field maps 1:1 to the dialog. See [`config.example.json`](config.example.j
 | `interval` | Poll interval (seconds) | 60 | 10–3600 |
 | `max_retry` | Max resumes per trigger | 30 | 1–200 |
 | `cooldown` | Cooldown for the same stuck state (seconds) | 300 | 30–3600 |
-| `stale` | Quiet period before takeover (seconds), 0 = immediate | 120 | 0–3600 |
+| `stale` | Fallback quiet period before takeover (seconds), used only when the CLI's retry state can't be read; 0 = immediate | 120 | 0–3600 |
 | `backoff` | First wait before resuming (seconds) | 60 | 10–3600 |
 | `backoff_max` | Ceiling for the doubling wait | 300 | ≤ 7200 |
 | `skip_perm` | Skip the CLI's permission prompts | `true` | see warning |
@@ -167,14 +169,20 @@ failure, never `--continue`. `--continue` means "newest session in this director
 backoff that can last 30 minutes, "newest" may well be a session you opened yourself in another tab.
 The watchdog pins the id and resumes exactly that conversation.
 
-**2. Quiet-period threshold** (`stale`, default 120s). A session whose last line is `api_error` is
-not necessarily dead — the CLI retries internally for a while, and the file sits unchanged the whole
-time. Taking over too early means two processes writing one session. The watchdog waits for the file
-to go quiet first.
+**2. Reading the CLI's own retry state** (v4.0). A session whose last line is `api_error` is
+not necessarily dead — the CLI retries internally, and the file sits unchanged the whole time.
+Taking over too early means two processes writing one session. Instead of guessing from file
+silence, the watchdog reads what the CLI actually wrote: every `api_error` record carries
+`retryAttempt` / `maxRetries` / `retryInMs`. If `attempt < maxRetries` it is still retrying —
+hands off, and wait the exact `retryInMs` it asked for. Only when retries are exhausted *and* the
+give-up message appears does it take over immediately. The `stale` quiet period remains as a
+fallback for older CLIs that don't write these fields.
 
 **3. Process-tree kill.** On Windows, npm's `claude.cmd` is a shim: the real tree is
 `cmd.exe → node.exe`. Terminating the shim leaves an orphan `node` that keeps writing the session and
 keeps the stdin handle open. The watchdog kills with `taskkill /PID <pid> /T /F`.
+On macOS/Linux the child is started in its own process group (`start_new_session`) and killed with
+`killpg`, for the same reason.
 
 Two more things worth knowing:
 
@@ -228,8 +236,10 @@ Dashboards tell you the run died. This one brings it back.
 
 Stated plainly, because you'll hit them:
 
-- **Windows only.** Process management is `taskkill` / `tasklist`. macOS/Linux would need a different
-  kill path and isn't done.
+- **macOS / Linux support is new in v4.0 and not yet verified on real hardware.**
+  The Unix kill path (process groups) and window icon are implemented, and the session-directory
+  encoding has a fuzzy-match fallback — but if the app can't find your sessions, run
+  `ls ~/.claude/projects` and check the directory name matches the encoded project path.
 - **No "user is typing in this session" detection.** The quiet period is a cheap mitigation, not a
   real fix — a proper fix needs process-level ownership.
 - **No tray icon, no autostart.** Make a shortcut if you want it at login.

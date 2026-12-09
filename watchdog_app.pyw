@@ -26,6 +26,12 @@
 - v3.9：会话发现细化——token 拆成 输入/输出/缓存命中/缓存未命中 四列（合计=输入+输出；
         命中=读缓存，未命中=新输入+写缓存），新增「简介」列（取会话第一条用户输入），
         底部合计按四项分列；全部按钮/菜单文案去掉结尾省略号
+- v4.0：接管判定改读 CLI 自己写下的重试状态（retryAttempt/maxRetries/retryInMs/source），
+        取代"文件静默 N 秒"的猜测——还在重试就绝不插手（避免双进程同写一个会话），
+        用尽重试并写出放弃消息才立刻接管；首次退避不低于服务端给的 retryInMs。
+        同时支持 macOS / Linux：CLI 定位不再写死 .cmd、打开目录改用 open/xdg-open、
+        进程树杀改用进程组（start_new_session + killpg）、会话目录编码兼容 Unix 路径
+        并带前缀模糊匹配兜底、窗口图标非 Windows 走 PNG
 """
 import os
 import re
@@ -34,6 +40,7 @@ import glob
 import json
 import time
 import uuid
+import signal
 import socket
 import shutil
 import threading
@@ -49,7 +56,7 @@ CFG_PATH = os.path.join(APP_DIR, "config.json")
 ICON_PATH = os.path.join(APP_DIR, "watchdog.ico")
 ICON_PNG = os.path.join(APP_DIR, "watchdog.png")
 SINGLE_INSTANCE_PORT = int(os.environ.get("WATCHDOG_PORT", "47812"))
-VERSION = "3.9"
+VERSION = "4.0"
 
 RATE_RE = re.compile(
     r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota",
@@ -117,19 +124,61 @@ def fmt_phase(p):
 # ---------------- 引擎与会话检测 ----------------
 
 def find_cli(name):
-    for cand in (name + ".cmd", name + ".CMD", name):
+    """定位 claude/codex 可执行文件。
+
+    Windows 上 npm 全局安装的是 claude.cmd / codex.cmd（shim），
+    macOS / Linux 上是同名无扩展名可执行文件，两边都要找。
+    """
+    cands = (name + ".cmd", name + ".CMD", name) if os.name == "nt" else (name, name + ".cmd")
+    for cand in cands:
         p = shutil.which(cand)
         if p:
             return p
     return None
 
 
+def open_path(path):
+    """用系统默认程序打开文件/目录（跨平台）。
+
+    os.startfile 只有 Windows 有，macOS 用 open、其余 Unix 用 xdg-open。
+    """
+    if os.name == "nt":
+        os.startfile(path)
+        return
+    opener = "open" if sys.platform == "darwin" else "xdg-open"
+    try:
+        subprocess.Popen([opener, path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        raise OSError(tr(f"无法打开（找不到 {opener}）：{path}",
+                         f"can't open (no {opener} found): {path}")) from e
+
+
 def encode_project(proj_dir):
-    return re.sub(r"[^A-Za-z0-9]", "-", proj_dir.replace("/", "\\").rstrip("\\/"))
+    """把项目路径编码成 ~/.claude/projects 下的目录名。
+
+    Windows 路径要把 / 换成 \\ 再把非字母数字全替成 -（C:/a/b → C--a-b）。
+    macOS / Linux 路径本来就没有反斜杠，直接替换即可；
+    注意开头是 / 时编码结果会以 - 开头（/home/u/p → -home-u-p）。
+    """
+    p = proj_dir.replace("/", "\\") if os.name == "nt" else proj_dir
+    return re.sub(r"[^A-Za-z0-9]", "-", p.rstrip("\\/"))
 
 
 def claude_session_dir(proj_dir):
-    return os.path.join(os.path.expanduser("~"), ".claude", "projects", encode_project(proj_dir))
+    d = os.path.join(os.path.expanduser("~"), ".claude", "projects", encode_project(proj_dir))
+    if os.path.isdir(d):
+        return d
+    # 编码规则随 CLI 版本可能变（且下划线/连字符的折叠规则不保证一致），
+    # 找不到就按前缀模糊匹配：同一条路径的前缀是稳定的。
+    try:
+        stem = encode_project(proj_dir)
+        root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
+        for name in os.listdir(root):
+            if name == stem or name.rstrip("-") == stem.rstrip("-"):
+                return os.path.join(root, name)
+    except OSError:
+        pass
+    return d
 
 
 def latest_claude_session(proj_dir):
@@ -268,16 +317,58 @@ def _sess_error_of(obj):
     return None
 
 
+def _sess_retry_state(obj):
+    """从一条会话记录里取 CLI 自己的重试状态。
+
+    Claude Code 每次内部重发都会写一条 api_error，里面带着服务端让它等多久、
+    现在是第几次重试、总共会重试几次：
+        {"subtype":"api_error","retryInMs":36705,"retryAttempt":10,
+         "maxRetries":10,"source":"request_retry", ...}
+    这是"CLI 还在自己重试"还是"CLI 已经放弃"的确定信号，比"文件多久没动"准得多。
+
+    返回 (attempt, max_retries, retry_in_ms, source)；取不到就返回 None。
+    """
+    if not isinstance(obj, dict):
+        return None
+    if not (obj.get("type") == "system" and obj.get("subtype") == "api_error"):
+        return None
+
+    def _int(key):
+        v = obj.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return int(v)
+
+    attempt, total, wait = _int("retryAttempt"), _int("maxRetries"), _int("retryInMs")
+    if attempt is None and total is None and wait is None:
+        return None
+    return (attempt, total, wait, obj.get("source") or "")
+
+
 def claude_stuck(session_file):
     """会话是否停在报错上：从文件尾往前找"最后一条真实记录"，
-    跳过 last-prompt / cost-state 这类记账行，再判断它是不是报错。"""
+    跳过 last-prompt / cost-state 这类记账行，再判断它是不是报错。
+
+    第三个返回值是 CLI 自己的重试状态（见 _sess_retry_state），供调用方
+    判断"还在重试别插手"还是"已放弃可以接管"。
+
+    第四个返回值 gave_up：最后一条报错是不是 CLI 用完重试次数后写出的
+    <synthetic> 放弃消息。是的话说明进程已经退出，可以立刻接管。
+
+    注意：CLI 放弃时会在最后一条 api_error 后面追加一条 <synthetic> 报错消息，
+    那条不带重试字段。所以最后一条是 synthetic 时要继续往前找最近的 api_error，
+    才能拿到"它到底重试到第几次"——否则永远拿不到状态，只能退回静默门槛。
+    """
     try:
         size = os.path.getsize(session_file)
         with open(session_file, "rb") as fh:
             fh.seek(max(0, size - 131072))
             lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return False, None
+        return False, None, None, False
+    retry = None
+    err = None
+    is_final_notice = False
     for raw in reversed(lines):
         raw = raw.strip()
         if not raw:
@@ -286,11 +377,36 @@ def claude_stuck(session_file):
             obj = json.loads(raw)
         except ValueError:
             continue          # 尾部截断的半行，跳过
-        if isinstance(obj, dict) and obj.get("type") in _SESS_META_TYPES:
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("type") in _SESS_META_TYPES:
             continue          # 记账行，不是对话内容
-        err = _sess_error_of(obj)
-        return (True, err) if err else (False, None)
-    return False, None
+        # 往后扫的过程中顺手记下最近一条 api_error 的重试状态
+        if retry is None:
+            retry = _sess_retry_state(obj)
+        if err is None:
+            e = _sess_error_of(obj)
+            if e:
+                err = e
+                # 最后一条报错是 synthetic / isApiErrorMessage（而非 api_error 本身）
+                is_final_notice = not (obj.get("type") == "system"
+                                       and obj.get("subtype") == "api_error")
+                # 若是 api_error 本身，它自带重试字段，可以直接收工
+                if not is_final_notice:
+                    break
+                # 若是 synthetic 放弃消息，还得继续往前找 api_error 的重试状态，
+                # 否则拿不到"重试到第几次"，只能退回静默门槛
+                continue
+        else:
+            # 报错已找到、状态也拿到了，收工
+            break
+    if err is None:
+        return False, None, None, False
+    # 最后一条是放弃消息、且重试次数已用尽 → CLI 已经放弃并退出，可以立刻接管
+    gave_up = bool(is_final_notice and retry
+                   and retry[0] is not None and retry[1]
+                   and retry[0] >= retry[1])
+    return True, err, retry, gave_up
 
 
 def fmt_elapsed(sec):
@@ -393,7 +509,7 @@ def default_monitor(**kw):
         "interval": 60,
         "max_retry": 30,
         "cooldown": 300,            # 同一卡死状态重复触发的冷却秒数
-        "stale": 120,               # 接管静默门槛：文件这么多秒没动静才接管（0=立即）
+        "stale": 120,               # 兜底静默门槛：读不到 CLI 重试状态时，文件这么多秒没动静才接管（0=立即）
         "backoff": 60,              # 首次续跑前等待秒数，之后逐次翻倍
         "backoff_max": 300,         # 单次等待上限（翻倍封顶）
         "skip_perm": True,
@@ -611,8 +727,14 @@ class Watchdog:
 
     @staticmethod
     def _kill_tree(p):
-        """npm 的 claude.cmd/codex.cmd 只是 shim，真实进程树是 cmd.exe → node.exe；
-        terminate 只杀 cmd.exe，node 成孤儿继续写会话（再启动就是同会话双进程），必须按树杀。"""
+        """按进程树杀子进程。
+
+        Windows：npm 的 claude.cmd/codex.cmd 只是 shim，真实进程树是 cmd.exe → node.exe；
+        terminate 只杀 cmd.exe，node 成孤儿继续写会话（再启动就是同会话双进程），必须 taskkill /T。
+
+        macOS / Linux：子进程用 start_new_session=True 起在自己的进程组里，
+        直接 killpg 杀整组；不加进程组的话 kill 只会打到 shim，node 一样变孤儿。
+        """
         if os.name == "nt":
             try:
                 r = subprocess.run(
@@ -623,6 +745,17 @@ class Watchdog:
                 if r.returncode == 0:
                     return
             except (OSError, subprocess.SubprocessError):
+                pass
+        else:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                try:
+                    p.wait(timeout=3)
+                    return
+                except subprocess.TimeoutExpired:
+                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                    return
+            except (OSError, ProcessLookupError, AttributeError):
                 pass
         try:
             p.terminate()
@@ -712,10 +845,13 @@ class Watchdog:
             tail.start()
         try:
             with self._lock:
+                # Windows 用 CREATE_NO_WINDOW 藏掉黑框；macOS/Linux 用 start_new_session
+                # 把子进程放进独立进程组，_kill_tree 才能整组杀（否则 node 会变孤儿继续写会话）
+                popen_kw = {"creationflags": flags} if os.name == "nt" else {"start_new_session": True}
                 self._proc = subprocess.Popen(
                     cmd, cwd=self.cfg["proj_dir"], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    creationflags=flags, text=True, encoding="utf-8", errors="replace",
+                    text=True, encoding="utf-8", errors="replace", **popen_kw,
                 )
             proc = self._proc
             try:
@@ -825,10 +961,18 @@ class Watchdog:
                     f"↳ Resume target pinned to session {self._resume_sid[:8]} (--resume); "
                     "it won't drift to a newer session in the directory"), "info")
 
-    def _continue_loop(self, first_hit="rate"):
+    def _continue_loop(self, first_hit="rate", first_wait=0):
         engine = self.cfg["engine"]
         backoff = self.cfg.get("backoff", 60)
         cap = self.cfg.get("backoff_max", 300)
+        # first_wait：服务端在 retryInMs 里说的等待秒数。配置值比它短就抬到它，
+        # 否则续跑会正好撞进 CLI 自己的重试窗口（实测第 7 次起要等 36 秒，
+        # 而默认 backoff 常配成 30 秒）。只影响第一次，之后照常指数退避。
+        if first_wait and first_wait > backoff:
+            backoff = int(min(first_wait, max(cap, first_wait)))
+            self.log(tr(f"↳ 服务端要求至少等 {human_dur(first_wait)}，首次等待已按它调整",
+                        f"↳ Server asked for at least {human_dur(first_wait)}; "
+                        "first wait adjusted to match"), "info")
         attempt = 0
         max_retry = self.cfg["max_retry"]
         self.stats["rate_hits"] += 1
@@ -1001,26 +1145,59 @@ class Watchdog:
                 f = latest_claude_session(proj)
             self._sess_file = f
             if f:
-                stuck, err = claude_stuck(f)
+                stuck, err, retry, gave_up = claude_stuck(f)
                 fsid = os.path.basename(f)[:8]
                 try:
                     age = time.time() - os.path.getmtime(f)
                 except OSError:
                     age = 0
                 if stuck:
-                    # 接管静默门槛：报错太新说明 CLI 可能还在自己内部重试，
-                    # 此时插手就是双进程同写一个会话；等文件彻底静默再接管（0=立即，旧行为）
+                    # 优先信 CLI 自己写下的重试状态（v4.0）：
+                    #   attempt < maxRetries → 它还在重发，插手就是双进程同写一个会话，绝对不碰；
+                    #   attempt >= maxRetries 且已写出 <synthetic> 放弃消息 → 进程已退出，立刻接管。
+                    # 拿不到重试状态时（老版本 CLI / 非 api_error 的报错）才退回"静默门槛"猜测。
                     gate = max(0, int(self.cfg.get("stale", 120)))
-                    if gate and age < gate:
+                    attempt = total = wait_ms = None
+                    if retry:
+                        attempt, total, wait_ms = retry[0], retry[1], retry[2]
+                    still_retrying = (attempt is not None and total is not None
+                                      and total > 0 and attempt < total)
+                    # 最后一条 api_error 用完了重试次数，但它还没写放弃消息 → 可能仍在等最后一次
+                    exhausted = (attempt is not None and total is not None
+                                 and total > 0 and attempt >= total)
+                    hold = 0.0
+                    if still_retrying:
+                        # 它说了还要等多久：按服务端给的时长等，比静默门槛准
+                        hold = (wait_ms or 0) / 1000.0 + 2.0
+                    elif exhausted and not gave_up:
+                        # 重试次数用尽但没看到放弃消息：保守等满它最后一次的 retryInMs，
+                        # 再加一点余量，避免抢在它真正退出前写同一个会话
+                        hold = (wait_ms or 0) / 1000.0 + 5.0 - age
+                    elif attempt is None and gate:
+                        hold = gate - age
+                    if hold > 0:
                         if time.time() - getattr(self, "_gate_t", 0.0) >= 60:
                             self._gate_t = time.time()
-                            self.log(tr(f"[巡检] 会话 {fsid} 报错了，但 {human_dur(age)}前刚有动静——"
-                                        f"CLI 可能还在自己重试，先不插手；静默满 {human_dur(gate)}"
-                                        "还没恢复就接管",
-                                        f"[Poll] session {fsid} errored, but it was active "
-                                        f"{human_dur(age)} ago — the CLI may still be retrying on its own, "
-                                        f"holding off; taking over after {human_dur(gate)} of silence "
-                                        "without recovery"), "warn")
+                            if still_retrying:
+                                self.log(tr(f"[巡检] 会话 {fsid} 还在自己重试（第 {attempt}/{total} 次），"
+                                            f"先不插手；它说还要等 {human_dur(hold)}",
+                                            f"[Poll] session {fsid} is still retrying on its own "
+                                            f"(attempt {attempt}/{total}), holding off; it says "
+                                            f"{human_dur(hold)} to go"), "warn")
+                            elif exhausted:
+                                self.log(tr(f"[巡检] 会话 {fsid} 重试次数已用尽（第 {attempt}/{total} 次），"
+                                            f"但还没确认它退出；再等 {human_dur(hold)} 就接管",
+                                            f"[Poll] session {fsid} has used up its retries "
+                                            f"(attempt {attempt}/{total}) but hasn't confirmed exit; "
+                                            f"taking over in {human_dur(hold)}"), "warn")
+                            else:
+                                self.log(tr(f"[巡检] 会话 {fsid} 报错了，但 {human_dur(age)}前刚有动静——"
+                                            f"CLI 可能还在自己重试，先不插手；静默满 {human_dur(gate)}"
+                                            "还没恢复就接管",
+                                            f"[Poll] session {fsid} errored, but it was active "
+                                            f"{human_dur(age)} ago — the CLI may still be retrying on its own, "
+                                            f"holding off; taking over after {human_dur(gate)} of silence "
+                                            "without recovery"), "warn")
                     else:
                         # 同一文件状态（大小+mtime 未变）在冷却期内不重复续跑，避免空转刷日志
                         try:
@@ -1073,7 +1250,10 @@ class Watchdog:
                                 # 触发时把"卡住的这个会话"钉成续跑目标：--continue 只会续目录里最新，
                                 # 退避等待期间用户另开会话就会把「继续」写进别人家的会话
                                 self._resume_sid = os.path.splitext(os.path.basename(f))[0]
-                                self._continue_loop(first_hit=hit)
+                                # 服务端说的等待时长（retryInMs）当作首次退避的下限，
+                                # 免得配置的 backoff 太短、续跑正好撞进它的重试窗口
+                                hint = (wait_ms / 1000.0) if (wait_ms and wait_ms > 0) else 0
+                                self._continue_loop(first_hit=hit, first_wait=hint)
                                 # 放弃后刷新指纹：否则下一次巡检会立刻又触发一轮，白跑
                                 try:
                                     st = os.stat(f)
@@ -1200,7 +1380,8 @@ class MonitorDialog(tk.Toplevel):
         bf.grid(row=r, column=1, columnspan=2, sticky="w", pady=self.px(6))
         self._spin(bf, tr("首次等待(秒)", "First wait (s)"), self.v_backoff, 10, 3600)
         self._spin(bf, tr("等待上限(秒)", "Max wait (s)"), self.v_backoff_max, 10, 7200)
-        self._spin(bf, tr("接管静默(秒)", "Silence gate (s)"), self.v_stale, 0, 3600)
+        # v4.0：能读到 CLI 的重试状态时优先按它等，这个值只在读不到时兜底
+        self._spin(bf, tr("兜底静默(秒)", "Fallback silence (s)"), self.v_stale, 0, 3600)
 
         r += 1
         r = self._row_label(tr("错误规则", "Error rules"), r, top=True)
@@ -2106,8 +2287,11 @@ class App(tk.Tk):
 
     # ---- UI ----
     def _apply_window_icon(self):
-        """标题栏与任务栏图标：优先多尺寸 .ico，失败时退回 PNG。"""
-        if os.path.exists(ICON_PATH):
+        """标题栏与任务栏图标：Windows 用多尺寸 .ico，macOS/Linux 用 PNG。
+
+        macOS 的 Tk 不认 .ico（iconbitmap 会抛 TclError），所以非 Windows 直接走 PNG。
+        """
+        if os.name == "nt" and os.path.exists(ICON_PATH):
             try:
                 self.iconbitmap(ICON_PATH)
                 return
@@ -2668,7 +2852,10 @@ class App(tk.Tk):
             return
         d = self.monitors[ids[0]]["cfg"]["proj_dir"]
         if os.path.isdir(d):
-            os.startfile(d)
+            try:
+                open_path(d)
+            except OSError as e:
+                self.log("", tr("界面", "ui"), str(e), "error")
         else:
             self.log("", tr("界面", "ui"),
                      tr(f"目录不存在：{d}", f"Directory doesn't exist: {d}"), "error")
@@ -2725,7 +2912,10 @@ class App(tk.Tk):
 
     def _open_logs(self):
         os.makedirs(LOG_DIR, exist_ok=True)
-        os.startfile(LOG_DIR)
+        try:
+            open_path(LOG_DIR)
+        except OSError as e:
+            self.log("", tr("界面", "ui"), str(e), "error")
 
     def _clear_log(self):
         self.log_buf = []

@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
-[![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)](#环境要求)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#环境要求)
 [![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#环境要求)
 
 > **半夜三点 agent 挂了，看门狗替你敲下「继续」。**
@@ -48,8 +48,10 @@ flowchart LR
 
 ## 环境要求
 
-- **Windows 10 / 11**（进程管理用 `taskkill` / `tasklist`，见[已知限制](#已知限制)）
-- **Python 3.8+**，需带 tkinter（官方安装包默认带）
+- **Windows 10 / 11**、**macOS** 或 **Linux**
+  - Windows 用 `taskkill` 按进程树杀，macOS / Linux 用进程组（`killpg`），见[已知限制](#已知限制)
+- **Python 3.8+**，需带 tkinter（Windows 官方安装包默认带；
+  macOS 用 `brew install python-tk`，Debian/Ubuntu 用 `sudo apt install python3-tk`）
 - **Claude Code** 和/或 **Codex CLI**（npm 全局安装）：
 
 ```bash
@@ -130,7 +132,7 @@ pythonw watchdog_app.pyw
 | `interval` | 巡检间隔（秒） | 60 | 10–3600 |
 | `max_retry` | 单次触发的最大续跑次数 | 30 | 1–200 |
 | `cooldown` | 同一卡死状态的冷却（秒） | 300 | 30–3600 |
-| `stale` | 接管静默门槛（秒），0 = 立即接管 | 120 | 0–3600 |
+| `stale` | 兜底静默门槛（秒），仅在读不到 CLI 重试状态时生效，0 = 立即接管 | 120 | 0–3600 |
 | `backoff` | 首次续跑前的退避等待（秒） | 60 | 10–3600 |
 | `backoff_max` | 单次等待上限（每次 ×2 封顶） | 300 | ≤ 7200 |
 | `skip_perm` | 跳过 CLI 的权限确认 | `true` | 见下方安全提示 |
@@ -154,12 +156,17 @@ pythonw watchdog_app.pyw
 `--continue` 的语义是「这个目录里最新的会话」——而一次退避可能长达 30 分钟，这期间你在另一个标签页随手
 开的新会话就成了「最新」。看门狗钉死 ID，续的永远是那个卡住的对话。
 
-**2. 接管静默门槛**（`stale`，默认 120 秒）。最后一行是 `api_error` ≠ CLI 已经放弃——它内部还在重试，文件
-在这段时间里本来就不增长。接管太早就是两个进程同写一个会话。所以先等文件安静下来。
+**2. 读 CLI 自己写下的重试状态**（v4.0）。最后一行是 `api_error` ≠ CLI 已经放弃——它内部还在重试，文件
+在这段时间里本来就不增长。接管太早就是两个进程同写一个会话。看门狗不再靠"文件静默了多久"去猜，
+而是直接读 CLI 写进会话文件的东西：每条 `api_error` 都带 `retryAttempt` / `maxRetries` / `retryInMs`。
+`attempt < maxRetries` 就是还在重试——绝不插手，并按它要求的 `retryInMs` 精确等待；
+只有重试次数用尽、且放弃消息已经写出，才立刻接管。`stale` 静默门槛保留，作为读不到这些字段
+（老版本 CLI）时的兜底。
 
 **3. 按进程树杀。** Windows 上 npm 的 `claude.cmd` 只是 shim，真正的进程树是 `cmd.exe → node.exe`。只
 terminate shim 会留下孤儿 `node` 继续写会话、继续攥着 stdin 句柄。看门狗用
-`taskkill /PID <pid> /T /F`。
+`taskkill /PID <pid> /T /F`。macOS / Linux 上子进程起在独立进程组（`start_new_session`），
+用 `killpg` 整组杀，道理一样。
 
 另外两点值得知道：
 
@@ -200,7 +207,9 @@ terminate shim 会留下孤儿 `node` 继续写会话、继续攥着 stdin 句�
 
 直说，因为你一定会撞上：
 
-- **仅 Windows。** 进程管理依赖 `taskkill` / `tasklist`，macOS / Linux 需要另一套 kill 路径，还没做。
+- **macOS / Linux 支持是 v4.0 新加的，还没在真机上验证。**
+  Unix 的进程组杀和窗口图标都已实现，会话目录编码也加了模糊匹配兜底——
+  但如果程序找不到会话，先跑 `ls ~/.claude/projects` 核对目录名与编码后的项目路径是否一致。
 - **没有「用户正在敲这个会话」的检测。** 静默门槛是低成本缓解，不是真解——彻底解决需要进程级归属判断。
 - **无托盘常驻、无开机自启。** 想要就自己建个快捷方式。
 - **统计重启归零。** 没历史，日志也没保留天数策略。
