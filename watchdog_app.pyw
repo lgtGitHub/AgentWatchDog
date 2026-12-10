@@ -32,6 +32,16 @@
         同时支持 macOS / Linux：CLI 定位不再写死 .cmd、打开目录改用 open/xdg-open、
         进程树杀改用进程组（start_new_session + killpg）、会话目录编码兼容 Unix 路径
         并带前缀模糊匹配兜底、窗口图标非 Windows 走 PNG
+- v4.1：修一批确定 bug——
+        ① claude_stuck 不再让"历史错误"覆盖后续正常回复，<synthetic> 必须带
+           isApiErrorMessage 才算报错（此前会把已恢复的会话误判成卡住并误发"继续"）；
+        ② 重试状态机改成"单一截止时间"：still_retrying 也会随文件静默超时接管，
+           retryInMs 只等一次（不再在 loop_watch 和 _continue_loop 里各等一遍），
+           字段不完整时回退静默门槛而不是直接接管；
+        ③ stop() 与子进程启动的竞态（停止后仍可能起进程）；
+        ④ macOS：续跑目标改用"启动前会话快照差集"而不是 ctime（Unix ctime 是元数据时间），
+           补 GUI 启动时的 PATH、配置/日志改写用户数据目录、单实例改每用户 Unix socket、
+           Tk 跨线程调用改队列、Cmd+Q 接清理、路径显示不再强转反斜杠。
 """
 import os
 import re
@@ -43,26 +53,53 @@ import uuid
 import signal
 import socket
 import shutil
+import queue
 import threading
 import subprocess
 import datetime
+import unicodedata
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_DIR = os.path.join(APP_DIR, "logs")
-CFG_PATH = os.path.join(APP_DIR, "config.json")
+
+
+def _resolve_data_dirs():
+    """资源目录（只读）和可写数据目录（配置/日志）必须分开。
+
+    Windows 上保持老行为（就写在程序目录里，升级不丢配置）；
+    macOS / Linux 上程序目录可能是只读的 .app bundle 或 PyInstaller 的临时解包目录，
+    写进去的东西重启就没了，所以改放用户数据目录。
+    返回 (data_dir, log_dir)。
+    """
+    if os.name == "nt":
+        return APP_DIR, os.path.join(APP_DIR, "logs")
+    if sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support/Watchdog")
+        return base, os.path.expanduser("~/Library/Logs/Watchdog")
+    base = os.path.join(os.environ.get("XDG_DATA_HOME")
+                        or os.path.expanduser("~/.local/share"), "Watchdog")
+    return base, os.path.join(base, "logs")
+
+
+DATA_DIR, LOG_DIR = _resolve_data_dirs()
+CFG_PATH = os.path.join(DATA_DIR, "config.json")
+LEGACY_CFG_PATH = os.path.join(APP_DIR, "config.json")
 ICON_PATH = os.path.join(APP_DIR, "watchdog.ico")
 ICON_PNG = os.path.join(APP_DIR, "watchdog.png")
 SINGLE_INSTANCE_PORT = int(os.environ.get("WATCHDOG_PORT", "47812"))
-VERSION = "4.0"
+VERSION = "4.1"
 
 RATE_RE = re.compile(
     r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota",
     re.I,
 )
 AUTH_RE = re.compile(r"\b401\b|Unauthorized|authentication|invalid.{0,20}key|forbidden", re.I)
+
+# CLI 说"我还要等 retryInMs"时，最多信它这么久。超过这个时间会话仍无任何写入，
+# 就当作进程已死并接管——否则 CLI 在写放弃消息前崩溃，看门狗会永远不插手。
+RETRY_HOLD_CAP = 900.0
 
 C = {
     "bg": "#eef1f6",
@@ -123,15 +160,56 @@ def fmt_phase(p):
 
 # ---------------- 引擎与会话检测 ----------------
 
+def _extra_bin_dirs():
+    """GUI 进程（Finder / Dock / LaunchAgent / 打包 .app）不读 .zshrc，
+    PATH 往往只剩 /usr/bin:/bin，Homebrew / npm / nvm 装的 CLI 全都看不见。
+    这里把常见安装位置补出来。"""
+    if os.name == "nt":
+        return []
+    dirs = [
+        "/opt/homebrew/bin", "/opt/homebrew/sbin",     # Apple Silicon Homebrew
+        "/usr/local/bin", "/usr/local/sbin",           # Intel Homebrew / 手动安装
+        os.path.expanduser("~/.local/bin"),
+        os.path.expanduser("~/.npm-global/bin"),
+        os.path.expanduser("~/.bun/bin"),
+        os.path.expanduser("~/.volta/bin"),
+    ]
+    nvm = os.path.expanduser("~/.nvm/versions/node")
+    try:
+        for name in sorted(os.listdir(nvm), reverse=True):
+            dirs.append(os.path.join(nvm, name, "bin"))
+    except OSError:
+        pass
+    return dirs
+
+
+def cli_env():
+    """给子进程用的环境：PATH 补齐 GUI 启动时缺失的目录。
+
+    不补的话：找不到 claude/codex；即使找到了，npm shim 里的
+    `#!/usr/bin/env node` 也会因为 PATH 里没有 node 而失败。
+    """
+    env = dict(os.environ)
+    if os.name != "nt":
+        parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        for d in _extra_bin_dirs():
+            if d not in parts and os.path.isdir(d):
+                parts.append(d)
+        env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
 def find_cli(name):
     """定位 claude/codex 可执行文件。
 
     Windows 上 npm 全局安装的是 claude.cmd / codex.cmd（shim），
     macOS / Linux 上是同名无扩展名可执行文件，两边都要找。
+    查找用的 PATH 走 cli_env()，避免 GUI 启动时找不到。
     """
     cands = (name + ".cmd", name + ".CMD", name) if os.name == "nt" else (name, name + ".cmd")
+    search = cli_env().get("PATH") if os.name != "nt" else None
     for cand in cands:
-        p = shutil.which(cand)
+        p = shutil.which(cand, path=search)
         if p:
             return p
     return None
@@ -164,20 +242,80 @@ def encode_project(proj_dir):
     return re.sub(r"[^A-Za-z0-9]", "-", p.rstrip("\\/"))
 
 
+def _norm_path(p):
+    """路径规范化：realpath + Unicode 规范化 + 大小写折叠。
+
+    macOS 上 /tmp → /private/tmp、/var → /private/var 是符号链接，APFS 的文件名
+    又可能以 NFD 存储，直接字符串比较会漏配。
+    """
+    if not p:
+        return ""
+    try:
+        q = os.path.realpath(p)
+    except OSError:
+        q = p
+    return os.path.normcase(unicodedata.normalize("NFC", q))
+
+
+def _claude_projects_root():
+    return os.path.join(os.path.expanduser("~"), ".claude", "projects")
+
+
+_SESS_DIR_CACHE = {}
+
+
 def claude_session_dir(proj_dir):
-    d = os.path.join(os.path.expanduser("~"), ".claude", "projects", encode_project(proj_dir))
+    """定位项目对应的 ~/.claude/projects/<编码名> 目录。
+
+    编码规则随 CLI 版本可能变，且下划线/连字符的折叠规则不保证一致，所以：
+      1) 先按标准编码精确命中；
+      2) 再按 realpath / Unicode 规范化后的多种编码变体精确命中；
+      3) 最后读各目录里会话文件头部的 cwd，按规范化路径反查（最可靠）。
+    不用 startswith 之类的模糊匹配——相似项目名会串目录。
+    """
+    root = _claude_projects_root()
+    d = os.path.join(root, encode_project(proj_dir))
     if os.path.isdir(d):
         return d
-    # 编码规则随 CLI 版本可能变（且下划线/连字符的折叠规则不保证一致），
-    # 找不到就按前缀模糊匹配：同一条路径的前缀是稳定的。
+
+    key = _norm_path(proj_dir)
+    cached = _SESS_DIR_CACHE.get(key)
+    if cached and os.path.isdir(cached):
+        return cached
+
+    stems = {encode_project(proj_dir), encode_project(proj_dir.rstrip("\\/"))}
     try:
-        stem = encode_project(proj_dir)
-        root = os.path.join(os.path.expanduser("~"), ".claude", "projects")
-        for name in os.listdir(root):
-            if name == stem or name.rstrip("-") == stem.rstrip("-"):
-                return os.path.join(root, name)
+        rp = os.path.realpath(proj_dir)
     except OSError:
-        pass
+        rp = proj_dir
+    stems.add(encode_project(rp))
+    stems.add(encode_project(rp.rstrip("\\/")))
+    stems = {s.rstrip("-") for s in stems}
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return d
+    for name in names:
+        if name in stems or name.rstrip("-") in stems:
+            hit = os.path.join(root, name)
+            _SESS_DIR_CACHE[key] = hit
+            return hit
+
+    # 兜底：按会话里的 cwd 反查
+    if key:
+        for name in names:
+            sub = os.path.join(root, name)
+            if not os.path.isdir(sub):
+                continue
+            try:
+                files = glob.glob(os.path.join(sub, "*.jsonl"))
+            except OSError:
+                continue
+            for f in files[:3]:
+                cwd = session_cwd(f)
+                if cwd and _norm_path(cwd) == key:
+                    _SESS_DIR_CACHE[key] = sub
+                    return sub
     return d
 
 
@@ -293,8 +431,27 @@ _SESS_META_TYPES = {
 }
 
 
+def _sess_text_of(msg):
+    """从 message.content 里取第一段文本。"""
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict) and part.get("text"):
+                return str(part["text"])
+    if isinstance(content, str):
+        return content
+    return ""
+
+
 def _sess_error_of(obj):
-    """从一条会话记录里取报错原文；不是报错记录就返回 None。"""
+    """从一条会话记录里取报错原文；不是报错记录就返回 None。
+
+    v4.1 修正：<synthetic> 不等于报错。真实会话里存在
+    isApiErrorMessage=false、model="<synthetic>"、内容为 "No response requested."
+    的正常收尾记录，旧实现只看 model 就判错，会把已经正常结束的会话误判成卡住。
+    现在必须 isApiErrorMessage=True 才算报错；该字段缺失（老版本 CLI）时，
+    只在文本确实像报错时才按报错处理。
+    """
     if not isinstance(obj, dict):
         return None
     if obj.get("type") == "system" and obj.get("subtype") == "api_error":
@@ -304,16 +461,18 @@ def _sess_error_of(obj):
             txt = err.get("formatted") or err.get("message") or "api_error"
         return clip_text(str(txt), 110)
     msg = obj.get("message")
-    synthetic = isinstance(msg, dict) and msg.get("model") == "<synthetic>"
-    if obj.get("isApiErrorMessage") or synthetic:
-        content = (msg or {}).get("content") if isinstance(msg, dict) else None
-        if isinstance(content, list):
-            for part in content:
-                if isinstance(part, dict) and part.get("text"):
-                    return clip_text(part["text"], 110)
-        if isinstance(content, str):
-            return clip_text(content, 110)
-        return tr("错误提示未恢复", "error notice not recovered")
+    if not isinstance(msg, dict):
+        return None
+    flag = obj.get("isApiErrorMessage")
+    if flag is False:
+        return None                      # 明确标注"这不是 API 报错"，正常记录
+    text = _sess_text_of(msg)
+    if flag is True:
+        return clip_text(text, 110) if text else tr("错误提示未恢复", "error notice not recovered")
+    # 字段缺失：只有 synthetic 且文本像报错才认
+    if msg.get("model") == "<synthetic>" and text and (
+            RATE_RE.search(text) or AUTH_RE.search(text) or "API Error" in text):
+        return clip_text(text, 110)
     return None
 
 
@@ -346,18 +505,26 @@ def _sess_retry_state(obj):
 
 
 def claude_stuck(session_file):
-    """会话是否停在报错上：从文件尾往前找"最后一条真实记录"，
-    跳过 last-prompt / cost-state 这类记账行，再判断它是不是报错。
+    """会话是否停在报错上。
+
+    判定规则（v4.1 修正）：从文件尾往前找**最后一条真实记录**（跳过
+    last-prompt / cost-state 这类记账行），只看这一条：
+      · 它不是报错 → 会话正常/已恢复，立刻返回"没卡住"，不再往前翻历史错误；
+      · 它是报错   → 卡住，再继续往前找**同一次失败**里最近的 api_error 拿重试状态。
+
+    v4.0 的回归：为了顺路采集重试状态而一直往前扫，导致"历史报错"覆盖了
+    后面已经出现的正常回复——会话明明恢复了还被判成卡住，甚至误发「继续」。
 
     第三个返回值是 CLI 自己的重试状态（见 _sess_retry_state），供调用方
     判断"还在重试别插手"还是"已放弃可以接管"。
 
     第四个返回值 gave_up：最后一条报错是不是 CLI 用完重试次数后写出的
-    <synthetic> 放弃消息。是的话说明进程已经退出，可以立刻接管。
+    放弃消息。是的话说明进程已经退出，可以立刻接管。
 
-    注意：CLI 放弃时会在最后一条 api_error 后面追加一条 <synthetic> 报错消息，
-    那条不带重试字段。所以最后一条是 synthetic 时要继续往前找最近的 api_error，
-    才能拿到"它到底重试到第几次"——否则永远拿不到状态，只能退回静默门槛。
+    注意：CLI 放弃时会在最后一条 api_error 后面追加一条放弃消息，那条不带
+    重试字段。所以最后一条是放弃消息时要继续往前找最近的 api_error，才能拿到
+    "它到底重试到第几次"——否则永远拿不到状态，只能退回静默门槛。
+    往前找时一旦遇到正常记录就停：那之前的 api_error 属于更早的失败，不能算这次的。
     """
     try:
         size = os.path.getsize(session_file)
@@ -366,6 +533,7 @@ def claude_stuck(session_file):
             lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return False, None, None, False
+
     retry = None
     err = None
     is_final_notice = False
@@ -381,25 +549,27 @@ def claude_stuck(session_file):
             continue
         if obj.get("type") in _SESS_META_TYPES:
             continue          # 记账行，不是对话内容
-        # 往后扫的过程中顺手记下最近一条 api_error 的重试状态
-        if retry is None:
-            retry = _sess_retry_state(obj)
+
         if err is None:
+            # 还没定性：这一条就是"最后一条真实记录"，直接决定卡没卡住
             e = _sess_error_of(obj)
-            if e:
-                err = e
-                # 最后一条报错是 synthetic / isApiErrorMessage（而非 api_error 本身）
-                is_final_notice = not (obj.get("type") == "system"
-                                       and obj.get("subtype") == "api_error")
-                # 若是 api_error 本身，它自带重试字段，可以直接收工
-                if not is_final_notice:
-                    break
-                # 若是 synthetic 放弃消息，还得继续往前找 api_error 的重试状态，
-                # 否则拿不到"重试到第几次"，只能退回静默门槛
-                continue
+            if not e:
+                return False, None, None, False   # 最后一条是正常记录 → 没卡住
+            err = e
+            is_api_error = (obj.get("type") == "system" and obj.get("subtype") == "api_error")
+            is_final_notice = not is_api_error
+            if is_api_error:
+                retry = _sess_retry_state(obj)   # 自带重试字段，收工
+                break
+            continue          # 放弃消息：继续往前找同一次失败的 api_error
         else:
-            # 报错已找到、状态也拿到了，收工
-            break
+            # 正在为"放弃消息"往前找重试状态
+            if obj.get("type") == "system" and obj.get("subtype") == "api_error":
+                retry = _sess_retry_state(obj)
+                break
+            if not _sess_error_of(obj):
+                break         # 遇到正常记录：再往前就是更早的失败了，不能借用
+
     if err is None:
         return False, None, None, False
     # 最后一条是放弃消息、且重试次数已用尽 → CLI 已经放弃并退出，可以立刻接管
@@ -494,7 +664,8 @@ def short_path(p):
     q = p
     if home and os.path.normcase(q).startswith(os.path.normcase(home)):
         q = "~" + q[len(home):]
-    return q.replace("/", "\\")
+    # 只有 Windows 才把 / 显示成 \；macOS / Linux 上强转会把 /Users/u/p 显示成 \Users\u\p
+    return q.replace("/", "\\") if os.name == "nt" else q
 
 
 def default_monitor(**kw):
@@ -519,13 +690,28 @@ def default_monitor(**kw):
     return cfg
 
 
+def read_config():
+    """读配置；首次迁移程序目录里的旧 config.json 到用户数据目录。"""
+    if not os.path.exists(CFG_PATH) and os.path.exists(LEGACY_CFG_PATH):
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            shutil.copyfile(LEGACY_CFG_PATH, CFG_PATH)
+        except OSError:
+            pass
+    for path in (CFG_PATH, LEGACY_CFG_PATH):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
 def load_prefs():
     """把 config.json 里的语言与续跑语句读进 PREFS（App 构建界面前调用，幂等）。"""
-    try:
-        with open(CFG_PATH, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        data = {}
+    data = read_config()
     if data.get("lang") in ("zh", "en"):
         PREFS["lang"] = data["lang"]
     for k in ("resume_zh", "resume_en"):
@@ -726,7 +912,18 @@ class Watchdog:
         return None
 
     @staticmethod
-    def _kill_tree(p):
+    def _pg_alive(pgid):
+        """进程组里是否还有活进程（组长退出不代表整组都没了）。"""
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except (OSError, AttributeError):
+            return False
+
+    @classmethod
+    def _kill_tree(cls, p):
         """按进程树杀子进程。
 
         Windows：npm 的 claude.cmd/codex.cmd 只是 shim，真实进程树是 cmd.exe → node.exe；
@@ -734,6 +931,8 @@ class Watchdog:
 
         macOS / Linux：子进程用 start_new_session=True 起在自己的进程组里，
         直接 killpg 杀整组；不加进程组的话 kill 只会打到 shim，node 一样变孤儿。
+        v4.1：先存好 pgid（组长退出后 getpgid 会失败），SIGTERM 后确认**整组**清空，
+        仍有残留再对整组 SIGKILL——不再把"组长退出"当成"整组退出"。
         """
         if os.name == "nt":
             try:
@@ -747,16 +946,36 @@ class Watchdog:
             except (OSError, subprocess.SubprocessError):
                 pass
         else:
+            pgid = None
             try:
-                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                pgid = os.getpgid(p.pid)
+            except (OSError, AttributeError):
+                pgid = None
+            if pgid is not None:
                 try:
-                    p.wait(timeout=3)
-                    return
-                except subprocess.TimeoutExpired:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                    return
-            except (OSError, ProcessLookupError, AttributeError):
-                pass
+                    os.killpg(pgid, signal.SIGTERM)
+                except (OSError, ProcessLookupError):
+                    pass
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    try:
+                        p.wait(timeout=0.2)      # 顺手回收组长
+                    except subprocess.TimeoutExpired:
+                        pass
+                    except OSError:
+                        pass
+                    if not cls._pg_alive(pgid):
+                        return
+                # 宽限期满仍有后代活着（常见于 node 忽略 SIGTERM）：整组强杀
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except (OSError, ProcessLookupError):
+                    pass
+                try:
+                    p.wait(timeout=2)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
+                return
         try:
             p.terminate()
         except OSError:
@@ -845,13 +1064,22 @@ class Watchdog:
             tail.start()
         try:
             with self._lock:
+                # v4.1 修竞态：stop() 可能已经跑过并看到 _proc=None 就返回了。
+                # 所以在持锁启动前再查一次 stop_evt，否则"点了停止还起进程"，
+                # 停止后仍会留下一个继续写会话的 claude/node。
+                if self.stop_evt.is_set():
+                    self.log(tr("[停止] 已收到停止指令，不再启动进程",
+                                "[Stop] stop requested, not starting the process"), "warn")
+                    return 127, ""
                 # Windows 用 CREATE_NO_WINDOW 藏掉黑框；macOS/Linux 用 start_new_session
                 # 把子进程放进独立进程组，_kill_tree 才能整组杀（否则 node 会变孤儿继续写会话）
                 popen_kw = {"creationflags": flags} if os.name == "nt" else {"start_new_session": True}
                 self._proc = subprocess.Popen(
                     cmd, cwd=self.cfg["proj_dir"], stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                    text=True, encoding="utf-8", errors="replace", **popen_kw,
+                    text=True, encoding="utf-8", errors="replace",
+                    env=cli_env(),          # GUI 启动时 PATH 不全，子进程要补齐
+                    **popen_kw,
                 )
             proc = self._proc
             try:
@@ -940,34 +1168,79 @@ class Watchdog:
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
         return cmd
 
+    def _snapshot_sessions(self):
+        """启动 CLI 前记下项目目录里已有的会话 id，用于事后识别"这轮新建的那个"。"""
+        if self.cfg.get("engine") != "claude":
+            return set()
+        proj = self.cfg.get("proj_dir") or ""
+        try:
+            return {os.path.splitext(os.path.basename(f))[0]
+                    for f in glob.glob(os.path.join(claude_session_dir(proj), "*.jsonl"))}
+        except OSError:
+            return set()
+
     def _lock_resume_target(self, since):
         """托管首轮被限速后，找出这轮任务实际新建的会话并钉死成续跑目标。
-        不钉死的话 --continue 会续"目录里最新"，期间用户在同目录另开 claude 就串台。"""
+        不钉死的话 --continue 会续"目录里最新"，期间用户在同目录另开 claude 就串台。
+
+        v4.1：不再用 os.path.getctime() 判断"新建"——macOS / Linux 的 ctime 是
+        inode 元数据变更时间，不是创建时间；同项目的旧会话只要在本轮被写过，
+        也会被当成"新建"，从而把「继续」写进别人的会话。
+        现在优先取"启动前快照里没有的新增 id"，并校验会话里的 cwd 属于本项目。
+        """
         if self.cfg.get("engine") != "claude":
             return
         proj = self.cfg.get("proj_dir") or ""
+        before = getattr(self, "_pre_sids", None) or set()
         try:
             files = glob.glob(os.path.join(claude_session_dir(proj), "*.jsonl"))
-            fresh = [f for f in files if os.path.getmtime(f) >= since]
-            if not fresh:
-                return
-            created = [f for f in fresh if os.path.getctime(f) >= since]
-            f = max(created or fresh, key=os.path.getmtime)
         except OSError:
             return
+        if not files:
+            return
+        # 1) 新增 id 优先（最可靠）
+        new_files = [f for f in files
+                     if os.path.splitext(os.path.basename(f))[0] not in before]
+        # 2) 校验 cwd 属于本项目，剔掉同目录下别人的会话
+        target = _norm_path(proj)
+        if target:
+            verified = [f for f in new_files if _norm_path(session_cwd(f)) == target]
+            if verified:
+                new_files = verified
+        if new_files:
+            try:
+                f = max(new_files, key=os.path.getmtime)
+            except OSError:
+                return
+        else:
+            # 拿不到新增 id（例如首轮没建新文件）时退回"本轮之后被写过"，
+            # 但仍然要过 cwd 校验；st_birthtime 只在 macOS 上作为辅助，不作为唯一依据。
+            try:
+                cand = [x for x in files if os.path.getmtime(x) >= since]
+            except OSError:
+                return
+            if target:
+                cand = [x for x in cand if _norm_path(session_cwd(x)) == target] or cand
+            if not cand:
+                return
+            try:
+                f = max(cand, key=os.path.getmtime)
+            except OSError:
+                return
         self._resume_sid = os.path.splitext(os.path.basename(f))[0]
         self.log(tr(f"↳ 续跑目标已钉死为会话 {self._resume_sid[:8]}（--resume），"
                     "不会续到目录里更新的其他会话",
                     f"↳ Resume target pinned to session {self._resume_sid[:8]} (--resume); "
                     "it won't drift to a newer session in the directory"), "info")
 
-    def _continue_loop(self, first_hit="rate", first_wait=0):
+    def _continue_loop(self, first_hit="rate", first_wait=0, immediate=False):
         engine = self.cfg["engine"]
         backoff = self.cfg.get("backoff", 60)
         cap = self.cfg.get("backoff_max", 300)
         # first_wait：服务端在 retryInMs 里说的等待秒数。配置值比它短就抬到它，
         # 否则续跑会正好撞进 CLI 自己的重试窗口（实测第 7 次起要等 36 秒，
         # 而默认 backoff 常配成 30 秒）。只影响第一次，之后照常指数退避。
+        # 注意：盯会话模式已经在判定阶段等过 retryInMs 了，不要再传进来重复等。
         if first_wait and first_wait > backoff:
             backoff = int(min(first_wait, max(cap, first_wait)))
             self.log(tr(f"↳ 服务端要求至少等 {human_dur(first_wait)}，首次等待已按它调整",
@@ -984,16 +1257,22 @@ class Watchdog:
                                 "[Stop] stopped by user, this retry round is aborted"), "warn")
                     return False
                 attempt += 1
-                self.phase = ("backoff", backoff, attempt)
-                start_at = time.time() + backoff
-                self.log(tr(f"[等待] 第 {attempt}/{max_retry} 次续跑将在 {human_dur(backoff)}后开始"
-                            f"（约 {human_clock(start_at)}）",
-                            f"[Wait] retry {attempt}/{max_retry} starts in {human_dur(backoff)} "
-                            f"(around {human_clock(start_at)})"), "warn")
-                if not self._sleep_stoppable(backoff, countdown=True):
-                    self.log(tr("[停止] 你点了停止，本轮续跑中止",
-                                "[Stop] stopped by user, this retry round is aborted"), "warn")
-                    return False
+                wait_now = 0 if (immediate and attempt == 1) else backoff
+                if wait_now > 0:
+                    self.phase = ("backoff", wait_now, attempt)
+                    start_at = time.time() + wait_now
+                    self.log(tr(f"[等待] 第 {attempt}/{max_retry} 次续跑将在 {human_dur(wait_now)}后开始"
+                                f"（约 {human_clock(start_at)}）",
+                                f"[Wait] retry {attempt}/{max_retry} starts in {human_dur(wait_now)} "
+                                f"(around {human_clock(start_at)})"), "warn")
+                    if not self._sleep_stoppable(wait_now, countdown=True):
+                        self.log(tr("[停止] 你点了停止，本轮续跑中止",
+                                    "[Stop] stopped by user, this retry round is aborted"), "warn")
+                        return False
+                else:
+                    self.log(tr(f"[等待] CLI 已确认放弃，第 {attempt}/{max_retry} 次续跑立即开始",
+                                f"[Wait] CLI confirmed it gave up; retry {attempt}/{max_retry} "
+                                "starts right away"), "warn")
                 backoff = min(backoff * 2, cap)
 
                 self.phase = ("resume", attempt)
@@ -1078,6 +1357,7 @@ class Watchdog:
         engine = self.cfg["engine"]
         self.phase = ("task",)
         self._resume_sid = ""
+        self._pre_sids = self._snapshot_sessions()   # 启动前快照，事后靠它识别本轮新建的会话
         self.log(tr(f"[启动] 托管模式：在 {self.cfg['proj_dir']} 下开新会话执行任务",
                     f"[Start] managed mode: starting a new session in {self.cfg['proj_dir']} for the task"))
         self.log(tr(f"↳ 任务内容：{clip_text(self.cfg['task'], 160)}",
@@ -1135,6 +1415,7 @@ class Watchdog:
         while not self.stop_evt.is_set():
             self.stats["polls"] += 1
             self.phase = ("poll", interval)
+            next_sleep = interval          # 默认睡一个巡检间隔；命中静默门槛时会缩短到截止点
             if sid:
                 f = os.path.join(claude_session_dir(proj), sid + ".jsonl")
                 if not os.path.isfile(f):
@@ -1152,38 +1433,43 @@ class Watchdog:
                 except OSError:
                     age = 0
                 if stuck:
-                    # 优先信 CLI 自己写下的重试状态（v4.0）：
-                    #   attempt < maxRetries → 它还在重发，插手就是双进程同写一个会话，绝对不碰；
-                    #   attempt >= maxRetries 且已写出 <synthetic> 放弃消息 → 进程已退出，立刻接管。
-                    # 拿不到重试状态时（老版本 CLI / 非 api_error 的报错）才退回"静默门槛"猜测。
+                    # 接管判定（v4.1 改成"单一截止时间"）：
+                    # 所有等待都从"会话最后一次写入"起算，只算一次，不叠加、不重复。
+                    #   拿不到完整重试状态      → 退回配置的静默门槛 stale；
+                    #   还在重试（attempt<total）→ 它说还要等 retryInMs，就等到 mtime+retryInMs+2；
+                    #                              超时仍未写入说明它已经死了，不再无限等；
+                    #   重试用尽但没写放弃消息   → 等 mtime+retryInMs+5，确认它退出；
+                    #   已写出放弃消息           → 进程已退出，立刻接管。
                     gate = max(0, int(self.cfg.get("stale", 120)))
                     attempt = total = wait_ms = None
                     if retry:
                         attempt, total, wait_ms = retry[0], retry[1], retry[2]
-                    still_retrying = (attempt is not None and total is not None
-                                      and total > 0 and attempt < total)
-                    # 最后一条 api_error 用完了重试次数，但它还没写放弃消息 → 可能仍在等最后一次
-                    exhausted = (attempt is not None and total is not None
-                                 and total > 0 and attempt >= total)
-                    hold = 0.0
-                    if still_retrying:
-                        # 它说了还要等多久：按服务端给的时长等，比静默门槛准
-                        hold = (wait_ms or 0) / 1000.0 + 2.0
-                    elif exhausted and not gave_up:
-                        # 重试次数用尽但没看到放弃消息：保守等满它最后一次的 retryInMs，
-                        # 再加一点余量，避免抢在它真正退出前写同一个会话
-                        hold = (wait_ms or 0) / 1000.0 + 5.0 - age
-                    elif attempt is None and gate:
-                        hold = gate - age
+                    # 三个字段齐全才敢信；缺一个就当没读到（v4.0 只看 attempt，缺 maxRetries 会直接接管）
+                    complete = (attempt is not None and total is not None and total > 0
+                                and wait_ms is not None and wait_ms >= 0)
+                    still_retrying = complete and attempt < total
+                    exhausted = complete and attempt >= total
+                    wait_s = (wait_ms / 1000.0) if complete else 0.0
+                    if gave_up:
+                        deadline = 0.0
+                    elif still_retrying:
+                        deadline = min(wait_s + 2.0, RETRY_HOLD_CAP)
+                    elif exhausted:
+                        deadline = wait_s + 5.0
+                    else:
+                        deadline = float(gate)
+                    hold = deadline - age
                     if hold > 0:
                         if time.time() - getattr(self, "_gate_t", 0.0) >= 60:
                             self._gate_t = time.time()
                             if still_retrying:
                                 self.log(tr(f"[巡检] 会话 {fsid} 还在自己重试（第 {attempt}/{total} 次），"
-                                            f"先不插手；它说还要等 {human_dur(hold)}",
+                                            f"先不插手；它说还要等 {human_dur(hold)}，"
+                                            "到点还没动静就按已卡死接管",
                                             f"[Poll] session {fsid} is still retrying on its own "
-                                            f"(attempt {attempt}/{total}), holding off; it says "
-                                            f"{human_dur(hold)} to go"), "warn")
+                                            f"(attempt {attempt}/{total}), holding off for "
+                                            f"{human_dur(hold)}; if nothing happens by then it will be "
+                                            "treated as dead and taken over"), "warn")
                             elif exhausted:
                                 self.log(tr(f"[巡检] 会话 {fsid} 重试次数已用尽（第 {attempt}/{total} 次），"
                                             f"但还没确认它退出；再等 {human_dur(hold)} 就接管",
@@ -1198,6 +1484,8 @@ class Watchdog:
                                             f"{human_dur(age)} ago — the CLI may still be retrying on its own, "
                                             f"holding off; taking over after {human_dur(gate)} of silence "
                                             "without recovery"), "warn")
+                        # 静默时间要准：只睡到截止点，别再白等一整个巡检间隔
+                        next_sleep = min(interval, max(1.0, hold + 0.5))
                     else:
                         # 同一文件状态（大小+mtime 未变）在冷却期内不重复续跑，避免空转刷日志
                         try:
@@ -1209,6 +1497,7 @@ class Watchdog:
                         if (fp and self.last_stuck and fp == self.last_stuck[0]
                                 and now - self.last_stuck[1] < cooldown):
                             wait = int(cooldown - (now - self.last_stuck[1]))
+                            next_sleep = min(interval, max(1.0, wait + 0.5))
                             # 冷却期只在"刚进入"和"快结束时"各提示一次，别每轮都刷
                             bucket = 0 if wait <= 30 else 1
                             if getattr(self, "_cooldown_bucket", None) != bucket:
@@ -1250,10 +1539,10 @@ class Watchdog:
                                 # 触发时把"卡住的这个会话"钉成续跑目标：--continue 只会续目录里最新，
                                 # 退避等待期间用户另开会话就会把「继续」写进别人家的会话
                                 self._resume_sid = os.path.splitext(os.path.basename(f))[0]
-                                # 服务端说的等待时长（retryInMs）当作首次退避的下限，
-                                # 免得配置的 backoff 太短、续跑正好撞进它的重试窗口
-                                hint = (wait_ms / 1000.0) if (wait_ms and wait_ms > 0) else 0
-                                self._continue_loop(first_hit=hit, first_wait=hint)
+                                # v4.1：retryInMs 已经在上面的"单一截止时间"里等过了，
+                                # 这里不再当首次退避下限传下去，否则同一个等待会被算两遍。
+                                # CLI 已明确写出放弃消息（进程已退出）时直接接管，不再额外退避。
+                                self._continue_loop(first_hit=hit, immediate=gave_up)
                                 # 放弃后刷新指纹：否则下一次巡检会立刻又触发一轮，白跑
                                 try:
                                     st = os.stat(f)
@@ -1267,7 +1556,7 @@ class Watchdog:
             elif not sid:
                 self.log(tr("[巡检] 这个目录下找不到 Claude 会话文件，请确认目录填对了",
                             "[Poll] no Claude session files found under this directory; check the path"))
-            self._sleep_stoppable(interval)
+            self._sleep_stoppable(next_sleep)
         self.log(tr("[停止] 盯会话已停止", "[Stop] watching stopped"), "warn")
 
 
@@ -2053,6 +2342,7 @@ class Toast(tk.Toplevel):
             pass
         self.master_app = master
         s = getattr(master, "s", 1.0)
+        self.font_ui = getattr(master, "font_ui", ("TkDefaultFont", 9))
         bg, accent = {
             "ok": ("#eaf7ef", C["green"]),
             "warn": ("#fdf4e5", C["orange"]),
@@ -2066,9 +2356,9 @@ class Toast(tk.Toplevel):
         inner.pack(fill="both", expand=True, padx=(max(1, int(4 * s)), 0))
         box = tk.Frame(inner, bg=bg)
         box.pack(fill="both", expand=True, padx=int(12 * s), pady=int(9 * s))
-        tk.Label(box, text=title, bg=bg, fg=C["text"], font=("Segoe UI", 9, "bold"),
+        tk.Label(box, text=title, bg=bg, fg=C["text"], font=(self.font_ui[0], 9, "bold"),
                  anchor="w").pack(fill="x")
-        tk.Label(box, text=msg, bg=bg, fg=C["sub"], font=("Segoe UI", 8), anchor="w",
+        tk.Label(box, text=msg, bg=bg, fg=C["sub"], font=(self.font_ui[0], 8), anchor="w",
                  justify="left", wraplength=w - int(46 * s)).pack(fill="x", pady=(int(3 * s), 0))
         self.update_idletasks()
         h = self.winfo_reqheight()
@@ -2138,20 +2428,34 @@ class App(tk.Tk):
         self.s = 1.0
         try:
             dpi = float(self.winfo_fpixels("1i"))
+            # Retina 上 fpixels 反映的是逻辑 DPI，缩放系数仍按 96 基准折算，范围限制在 1~2
             self.s = max(1.0, min(2.0, round(dpi / 96.0 * 4) / 4))
             self.tk.call("tk", "scaling", dpi / 72.0)
         except Exception:
             pass
-        self.font_ui = ("Segoe UI", 9)
         fams = set(tkfont.families(self))
-        self.mono = next((f for f in ("Cascadia Mono", "Consolas", "JetBrains Mono", "Courier New")
-                          if f in fams), "Consolas")
+        # 字体按平台选：Windows 用 Segoe UI，macOS 用系统自带的 Helvetica Neue / SF，
+        # 都没有就退回 Tk 默认字体——硬写 Segoe UI 在 Mac 上只会静默回退成别的字体
+        if os.name == "nt":
+            ui_cands = ("Segoe UI", "Microsoft YaHei UI", "Tahoma")
+        elif sys.platform == "darwin":
+            ui_cands = ("SF Pro Text", "Helvetica Neue", "PingFang SC", "Lucida Grande")
+        else:
+            ui_cands = ("DejaVu Sans", "Noto Sans CJK SC", "Liberation Sans")
+        ui_family = next((f for f in ui_cands if f in fams), "")
+        self.font_ui = (ui_family, 9) if ui_family else ("TkDefaultFont", 9)
+        mono_cands = (("Cascadia Mono", "Consolas", "JetBrains Mono", "Courier New")
+                      if os.name == "nt"
+                      else ("SF Mono", "Menlo", "Monaco", "JetBrains Mono", "DejaVu Sans Mono"))
+        self.mono = next((f for f in mono_cands if f in fams), "TkFixedFont")
 
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w = min(self.px(1120), int(sw * 0.94))
         h = min(self.px(800), int(sh * 0.9))
         self.geometry(f"{w}x{h}+{(sw - w)//2}+{max(0, (sh - h)//3)}")
-        self.minsize(self.px(980), self.px(680))
+        # 最小尺寸不能超过屏幕，否则小屏/高分屏上窗口会超出可视区域
+        self.minsize(min(self.px(980), max(480, int(sw * 0.9))),
+                     min(self.px(680), max(360, int(sh * 0.85))))
         self.configure(bg=C["bg"])
         self._apply_window_icon()
 
@@ -2161,6 +2465,7 @@ class App(tk.Tk):
         self.log_buf = []      # (line, level, mid)
         self.toast_q = []
         self._toasts = []
+        self._act_q = queue.Queue()   # 第二实例的唤窗请求，由主线程取（不能跨线程调 Tk）
         self._row_cache = {}
         self._sort = ("name", False)
         self._filter_mid = ""
@@ -2173,9 +2478,27 @@ class App(tk.Tk):
         self._build_ui()
         self._load_config()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if sys.platform == "darwin":
+            # macOS 的 Cmd+Q / Dock 退出走的是 tk::mac::Quit，不经过 WM_DELETE_WINDOW，
+            # 不接上的话退出时会跳过停监控、杀子进程、存配置和刷日志
+            try:
+                self.createcommand("tk::mac::Quit", self._on_close)
+            except tk.TclError:
+                pass
         self.after(200, self._pump_log)
+        self.after(300, self._pump_activation)
         self.after(500, self._tick)
         self.after(400, self._maybe_auto_restore)
+
+    def _pump_activation(self):
+        """主线程里取出唤窗请求并执行（socket 线程只负责往队列里放）。"""
+        try:
+            while True:
+                self._act_q.get_nowait()
+                self.activate()
+        except queue.Empty:
+            pass
+        self.after(300, self._pump_activation)
 
     # ---- 基础 ----
     def px(self, n):
@@ -2413,6 +2736,9 @@ class App(tk.Tk):
         self.tree.bind("<Double-1>", lambda _e: self._edit())
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_actions())
         self.tree.bind("<Button-3>", self._popup_menu)
+        if sys.platform == "darwin":
+            # macOS 用户习惯 Control+左键呼出右键菜单，部分 Tk/Aqua 版本不会自动转成 Button-3
+            self.tree.bind("<Control-Button-1>", self._popup_menu)
         self.tree.bind("<Delete>", lambda _e: self._delete())
         self.tree.bind("<F2>", lambda _e: self._edit())
         self.tree.bind("<Return>", lambda _e: self._start_sel())
@@ -2493,11 +2819,7 @@ class App(tk.Tk):
 
     # ---- 配置 ----
     def _load_config(self):
-        try:
-            with open(CFG_PATH, encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            data = {}
+        data = read_config()
         items = data.get("monitors")
         if items is None and data.get("proj_dir"):
             items = [data]  # 兼容 v2 单任务配置
@@ -2505,6 +2827,13 @@ class App(tk.Tk):
         for cfg in items or []:
             m = default_monitor(**{k: v for k, v in cfg.items() if k in keys})
             self.monitors[m["id"]] = {"cfg": m, "wd": None, "worker": None, "start_ts": None}
+            # 配置可能是从别的机器拷来的：路径在这台机器上不存在就明确提示，别让它默默巡检不到
+            d = m.get("proj_dir") or ""
+            if d and not os.path.isdir(d):
+                self.log(m["id"], m["name"] or tr("未命名", "unnamed"),
+                         tr(f"[配置] 项目目录在这台机器上不存在：{d}（请编辑该监控项重新选择目录）",
+                            f"[Config] project dir doesn't exist on this machine: {d} "
+                            "(edit this monitor and pick the directory again)"), "warn")
         self._settings["auto_restore"] = bool(data.get("auto_restore", False))
         self._settings["notify"] = bool(data.get("notify", True))
         self._last_running = list(data.get("running_ids", []) or [])
@@ -2534,10 +2863,19 @@ class App(tk.Tk):
             "resume_en": PREFS.get("resume_en", "continue"),
         }
         try:
-            with open(CFG_PATH, "w", encoding="utf-8") as fh:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            tmp = CFG_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh, ensure_ascii=False, indent=2)
-        except OSError:
-            pass
+            os.replace(tmp, CFG_PATH)     # 原子替换，写到一半被杀也不会留半个配置
+        except OSError as e:
+            # v4.1：不再静默吞掉——写不进去（只读目录 / 权限）必须让用户看见
+            try:
+                self.log("", tr("配置", "config"),
+                         tr(f"[错误] 配置保存失败（{CFG_PATH}）：{e}",
+                            f"[Error] failed to save config ({CFG_PATH}): {e}"), "error")
+            except Exception:
+                pass
 
     def _maybe_auto_restore(self):
         if not self._settings.get("auto_restore") or not self._last_running:
@@ -2995,8 +3333,17 @@ class App(tk.Tk):
             with open(os.path.join(LOG_DIR, name), "a", encoding="utf-8") as fh:
                 for line, _level, _mid in items:
                     fh.write(line + "\n")
-        except OSError:
-            pass
+            self._log_write_failed = False
+        except OSError as e:
+            # v4.1：日志写不进去要提示一次，否则"日志为空"根本无从排查
+            if not getattr(self, "_log_write_failed", False):
+                self._log_write_failed = True
+                try:
+                    self.log("", tr("日志", "log"),
+                             tr(f"[错误] 日志写入失败（{LOG_DIR}）：{e}",
+                                f"[Error] failed to write log ({LOG_DIR}): {e}"), "error")
+                except Exception:
+                    pass
 
     def _log_pass(self, item):
         line, level, mid = item
@@ -3137,10 +3484,49 @@ def load_icon_photo(target):
         return None
 
 
+def _instance_endpoint():
+    """单实例端点。
+
+    Windows 沿用固定的 loopback 端口。
+    macOS / Linux 改用每用户数据目录下的 Unix domain socket——固定 TCP 端口是整机
+    命名空间，别的用户跑着本程序、或别的服务占了 47812，都会误判成"已有实例"而拒绝启动。
+    """
+    if os.name == "nt":
+        return ("tcp", ("127.0.0.1", SINGLE_INSTANCE_PORT))
+    return ("unix", os.path.join(DATA_DIR, "instance.sock"))
+
+
 def acquire_single_instance():
+    kind, addr = _instance_endpoint()
+    if kind == "unix":
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+        except OSError:
+            return None
+        # 上次异常退出可能留下死 socket：连不上就当它不存在，删掉重绑
+        if os.path.exists(addr):
+            try:
+                probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                probe.settimeout(0.5)
+                probe.connect(addr)
+                probe.close()
+                return None            # 真的有人在监听
+            except OSError:
+                try:
+                    os.unlink(addr)
+                except OSError:
+                    return None
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.bind(addr)
+            s.listen(2)
+            return s
+        except OSError:
+            s.close()
+            return None
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        s.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
+        s.bind(addr)
         s.listen(2)
         return s
     except OSError:
@@ -3149,26 +3535,43 @@ def acquire_single_instance():
 
 
 def serve_activation(lock, app):
-    """第二实例连上来时，把已有窗口唤到前台"""
+    """第二实例连上来时，把已有窗口唤到前台。
+
+    v4.1：socket 线程不再直接调 Tk（macOS 上非主线程动 Tk 可能卡死/崩溃），
+    只往队列里放一个事件，由主线程的 after 泵取出来再 activate()。
+    """
     while True:
         try:
             conn, _ = lock.accept()
-            try:
-                conn.recv(16)
-            finally:
-                conn.close()
-            try:
-                app.after(0, app.activate)
-            except Exception:
-                return
         except OSError:
+            return
+        try:
+            data = conn.recv(32)
+        except OSError:
+            data = b""
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+        if not data.startswith(b"watchdog-activate"):
+            continue        # 不是本程序的握手（端口被别的服务占用时），忽略
+        try:
+            app._act_q.put("activate")
+        except Exception:
             return
 
 
 def notify_running_instance():
+    kind, addr = _instance_endpoint()
     try:
-        c = socket.create_connection(("127.0.0.1", SINGLE_INSTANCE_PORT), timeout=1.0)
-        c.sendall(b"activate")
+        if kind == "unix":
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.settimeout(1.0)
+            c.connect(addr)
+        else:
+            c = socket.create_connection(addr, timeout=1.0)
+        c.sendall(b"watchdog-activate")
         c.close()
         return True
     except OSError:

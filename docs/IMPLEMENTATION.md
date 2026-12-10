@@ -1,6 +1,6 @@
 # 看门狗 — 实现说明
 
-> 当前版本 v4.0（2026-12-09）。应用对外名称已简化为「看门狗」（原「AI 编程助手看门狗」）。
+> 当前版本 v4.1（2026-12-10）。应用对外名称已简化为「看门狗」（原「AI 编程助手看门狗」）。
 > v3.1 修复"目标会话下拉只有一个选项"；v3.2 重构界面并修复一批逻辑缺陷；
 > v3.3 改造日志（运行期实时进度 + 人话措辞）；v3.4 分清"Claude 内部重发"与"看门狗发继续"，
 > 退避参数进界面，锁定会话改用 `--resume <id>` 精确续跑，气泡停留延长到 10 秒；
@@ -10,7 +10,36 @@
 > v3.8 会话发现——扫全部会话 + 每会话 token 消耗统计（单位万，1 位小数），一键转盯会话监控项。
 > v3.9 会话发现细化——token 拆 输入/输出/缓存命中/未命中 分列 + 「简介」列（首条用户输入），按钮去省略号。
 > v4.0 接管判定改读 CLI 重试状态（retryAttempt/maxRetries/retryInMs）+ 支持 macOS / Linux。
+> v4.1 修复 v4.0 引入的误判与静默时间偏差，并补齐 macOS 的会话锁定 / CLI 环境 / 可写目录。
 > 优化前请先读本文件末尾的"验证过的关键事实"，避免改坏实测可用的逻辑。
+
+## v4.1 更新摘要（修复 v4.0 回归 + macOS 加固）
+
+**背景**：v4.0 为"顺手采集重试状态"改成了从文件尾一路往前扫，导致历史报错覆盖后续正常回复；
+同时 `retryInMs` 在判定阶段和首次退避阶段各等一遍，"静默 N 秒"实际偏差很大。
+
+| # | 问题 | 修复 |
+|---|---|---|
+| 1 | `claude_stuck()` 一直往前扫，`api_error → 正常 assistant` 仍判"卡住"（v3.9 不会） | 只看**最后一条真实记录**：它不是报错就立刻返回"没卡住"，历史错误不再算数；为放弃消息回溯重试状态时，遇到正常记录即停 |
+| 2 | `<synthetic>` 一律当报错 | 必须 `isApiErrorMessage=True` 才算；该字段为 `false`（如 "No response requested."）是正常收尾。字段缺失时仅在文本像报错时才认 |
+| 3 | `attempt < maxRetries` 永不接管（CLI 崩溃就永久放空） | 改成**单一截止时间**：`deadline = mtime + retryInMs + 2`（上限 `RETRY_HOLD_CAP=900s`），`hold = deadline - age`，超时即接管 |
+| 4 | `retryInMs` 被等两次 | 判定阶段已等过，`loop_watch` 不再把它当 `first_wait` 传给 `_continue_loop` |
+| 5 | 字段不完整（有 `retryAttempt` 缺 `maxRetries`）直接接管 | 三个字段齐全才信，否则回退 `stale` 静默门槛 |
+| 6 | 命中静默门槛后还要白等一整个巡检间隔 | 睡眠缩短到截止点（`next_sleep = min(interval, hold+0.5)`），冷却期同理 |
+| 7 | `gave_up=True` 仍走首次退避 | 新增 `immediate=` 参数，CLI 已确认放弃时第一次续跑不等待 |
+| 8 | 停止竞态：`stop()` 读到 `_proc=None` 返回，工作线程随后仍启动进程 | 持锁启动前复查 `stop_evt`，已停止则不再 `Popen` |
+| 9 | Unix 进程组：组长退出就返回，node 后代可能残留 | 先存 `pgid`，SIGTERM 后确认**整组**清空，宽限期满仍有残留则整组 SIGKILL |
+| 10 | macOS 用 `getctime` 判断新会话（Unix 的 ctime 是元数据时间） | 改为"启动前会话 id 快照 → 新增差集"，并校验会话内 `cwd` 属于本项目 |
+| 11 | Finder / Dock 启动时找不到 CLI 或 node | `cli_env()` 补 Homebrew / npm / nvm 等目录，`find_cli` 与 `Popen(env=)` 都用它 |
+| 12 | 配置/日志写死在程序目录，打包或只读安装即丢，且写失败静默 | macOS 走 `~/Library/Application Support/Watchdog` 与 `~/Library/Logs/Watchdog`（Windows 保持原位），旧配置自动迁移；写失败改为报错提示；配置改原子写 |
+| 13 | 会话目录"前缀模糊匹配"实为全等比较 | 改为多编码变体精确匹配 + 按会话内 `cwd`（realpath + Unicode 规范化）反查 |
+| 14 | 固定 TCP 端口做单实例，多用户 / 端口被占即误判 | macOS / Linux 改用用户数据目录下的 Unix domain socket，并加握手校验 |
+| 15 | socket 线程直接调 `Tk.after` | 改为只写 `queue.Queue`，主线程 `_pump_activation()` 取出后 `activate()` |
+| 16 | 其它 macOS 适配 | Cmd+Q / Dock 退出接 `tk::mac::Quit` → `_on_close`；Control+左键呼出右键菜单；路径显示不再强转反斜杠；字体按平台选（不再硬写 Segoe UI）；最小窗口尺寸不再超过屏幕；配置里的项目目录在本机不存在时启动即提示 |
+
+**验证**：`claude_stuck` 8 个回归样例全通过；接管时机 7 个边界（仍在重试 / 重试耗尽 / 已放弃 / 字段不全 / 无状态 × 静默时长）全通过；停止竞态、`immediate`、会话钉死、`cwd` 反查均已用临时样例验证；`--selftest` 通过。
+
+**未覆盖**：macOS 真机仍未实测（本轮全部为源码级修复 + 单元级回归）。
 
 ## v4.0 更新摘要（重试状态判定 + 跨平台）
 

@@ -74,8 +74,10 @@ pythonw watchdog_app.pyw
 3. 点「启动」。窗口关掉也没关系，任务照跑
 4. 界面默认中文；点工具栏「EN」切英文（英文界面下按钮显示「中文」）。运行中的监控不受影响，新日志跟随新语言
 
-首次启动自动生成 `config.json`（已被 .gitignore 忽略）。想看异常栈就用 `python watchdog_app.pyw` 代替
-`pythonw`。
+首次启动自动生成 `config.json`（已被 .gitignore 忽略）。Windows 上它就放在 `watchdog_app.pyw` 旁边；
+macOS 上写到 `~/Library/Application Support/Watchdog/config.json`、日志写到 `~/Library/Logs/Watchdog/`
+（Linux 用 `$XDG_DATA_HOME/Watchdog/`）——因为程序目录可能是只读的 app bundle。脚本旁边已有的
+`config.json` 会在首次启动时自动迁移过去。想看异常栈就用 `python watchdog_app.pyw` 代替 `pythonw`。
 
 ## 两种模式
 
@@ -156,12 +158,18 @@ pythonw watchdog_app.pyw
 `--continue` 的语义是「这个目录里最新的会话」——而一次退避可能长达 30 分钟，这期间你在另一个标签页随手
 开的新会话就成了「最新」。看门狗钉死 ID，续的永远是那个卡住的对话。
 
-**2. 读 CLI 自己写下的重试状态**（v4.0）。最后一行是 `api_error` ≠ CLI 已经放弃——它内部还在重试，文件
-在这段时间里本来就不增长。接管太早就是两个进程同写一个会话。看门狗不再靠"文件静默了多久"去猜，
+**2. 读 CLI 自己写下的重试状态**（v4.0，v4.1 加固）。最后一行是 `api_error` ≠ CLI 已经放弃——它内部还在重试，
+文件在这段时间里本来就不增长。接管太早就是两个进程同写一个会话。看门狗不再靠"文件静默了多久"去猜，
 而是直接读 CLI 写进会话文件的东西：每条 `api_error` 都带 `retryAttempt` / `maxRetries` / `retryInMs`。
-`attempt < maxRetries` 就是还在重试——绝不插手，并按它要求的 `retryInMs` 精确等待；
+`attempt < maxRetries` 就是还在重试——绝不插手，一直等到它自己给的截止时间（`mtime + retryInMs + 2s`）；
 只有重试次数用尽、且放弃消息已经写出，才立刻接管。`stale` 静默门槛保留，作为读不到这些字段
 （老版本 CLI）时的兜底。
+
+v4.1 把这套判定改成**单一截止时间**，不再无限期等待：CLI 若在写放弃消息前崩溃，看门狗不会因此永远不接管
+（等待有上限，静默超过截止时间即接管）；`retryInMs` 只等一次，不再在巡检和续跑里各等一遍；
+字段不完整（比如只有 `retryAttempt`、缺 `maxRetries`）时回退 `stale` 门槛，而不是直接接管。
+卡死判定本身也修了：只看**最后一条真实记录**——已恢复的会话不会再被更早的历史报错误判成卡住，
+`<synthetic>` 消息必须带 `isApiErrorMessage: true` 才算报错。
 
 **3. 按进程树杀。** Windows 上 npm 的 `claude.cmd` 只是 shim，真正的进程树是 `cmd.exe → node.exe`。只
 terminate shim 会留下孤儿 `node` 继续写会话、继续攥着 stdin 句柄。看门狗用
@@ -178,8 +186,10 @@ terminate shim 会留下孤儿 `node` 继续写会话、继续攥着 stdin 句�
 ## 卡死判定细节
 
 读会话文件（`~/.claude/projects/<编码路径>/<uuid>.jsonl`）**末尾 128KB**，最后一条**真实**记录含
-`"subtype":"api_error"` 或为 `<synthetic>` 合成消息，即判定卡死。记账行（`last-prompt`、`cost-state`）会被
-跳过，不会挡住下面的报错。
+`"subtype":"api_error"`，或为带 `isApiErrorMessage: true` 的 `<synthetic>` 合成消息，即判定卡死。
+记账行（`last-prompt`、`cost-state`）会被跳过，不会挡住下面的报错——但它们也**不会终止扫描**：
+只有最新那条真实记录说了算。如果它是正常回复，会话就是健康的，哪怕文件更上面还堆着一串报错
+（v4.1 修复；此前版本会越过已恢复的回复继续往前扫，可能给已经在正常工作的会话误发「继续」）。
 
 错误分类：
 
@@ -207,9 +217,14 @@ terminate shim 会留下孤儿 `node` 继续写会话、继续攥着 stdin 句�
 
 直说，因为你一定会撞上：
 
-- **macOS / Linux 支持是 v4.0 新加的，还没在真机上验证。**
-  Unix 的进程组杀和窗口图标都已实现，会话目录编码也加了模糊匹配兜底——
-  但如果程序找不到会话，先跑 `ls ~/.claude/projects` 核对目录名与编码后的项目路径是否一致。
+- **macOS / Linux 支持是 v4.0 新加的，v4.1 做了一轮加固，但仍然没在真机上验证。**
+  v4.1 修掉了审查中发现的平台缺陷：续跑目标不再靠 `getctime`（Unix 上它是 inode 变更时间，
+  会钉错会话）、GUI 启动时补齐 Homebrew / npm / nvm 的 PATH 让 `claude` / `codex` / `node` 真的找得到、
+  配置与日志改写用户数据目录、单实例改用每用户 Unix socket 而不是整机共享的 TCP 端口、
+  `Cmd+Q` 走和关窗口同一套清理。真机仍未测——如果程序找不到会话，先跑 `ls ~/.claude/projects`
+  核对目录名与编码后的项目路径是否一致。会话定位另外加了「按会话文件里记录的 `cwd` 反查」兜底。
+- **没有打包好的 `.app`、没有签名、没有 Dock 图标。** 直接 `python3 watchdog_app.pyw` 跑；
+  窗口图标有，Finder/Dock 图标没有。
 - **没有「用户正在敲这个会话」的检测。** 静默门槛是低成本缓解，不是真解——彻底解决需要进程级归属判断。
 - **无托盘常驻、无开机自启。** 想要就自己建个快捷方式。
 - **统计重启归零。** 没历史，日志也没保留天数策略。
@@ -223,12 +238,13 @@ python -m py_compile watchdog_app.pyw     :: 语法检查
 python watchdog_app.pyw --selftest        :: 构建主窗口 + 对话框 + 双语切换重建，约 2 秒自动退出
 ```
 
-约 2600 行，四层结构：工具函数层 / `Watchdog` 类（每监控项一个实例，daemon 线程）/ `MonitorDialog` /
-`App`（主窗口）。worker 线程经日志队列 + `after(200ms)` 泵回 tkinter 主线程。单实例保护占用
-`127.0.0.1:47812`，可用 `WATCHDOG_PORT` 改端口。所有用户可见文案走 `tr(中文, English)` 在产出点取值，
+约 3600 行，四层结构：工具函数层 / `Watchdog` 类（每监控项一个实例，daemon 线程）/ `MonitorDialog` /
+`App`（主窗口）。worker 线程经日志队列 + `after(200ms)` 泵回 tkinter 主线程，后台线程不直接碰 Tk。
+单实例保护在 Windows 上占用 `127.0.0.1:47812`（可用 `WATCHDOG_PORT` 改端口），macOS / Linux 上改用
+数据目录下的每用户 Unix socket。所有用户可见文案走 `tr(中文, English)` 在产出点取值，
 切语言 = 写盘 + `_rebuild_ui()` 整树重建界面（数据与日志缓冲不动）。
 
-架构分层、v3.1–v3.7 演进记录、踩坑与实测结论见 [开发笔记](docs/IMPLEMENTATION.md)。
+架构分层、v3.1–v4.1 演进记录、踩坑与实测结论见 [开发笔记](docs/IMPLEMENTATION.md)。
 
 ## License
 

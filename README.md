@@ -78,8 +78,11 @@ pythonw watchdog_app.pyw
 3. Click **Start**. Close the window if you like; the run continues.
 4. The UI starts in Chinese. Click **EN** in the toolbar to switch to English (the button reads **中文** in English mode). Running monitors are unaffected; new log lines follow the new language.
 
-`config.json` is generated on first launch (git-ignored). Use `python watchdog_app.pyw` instead of
-`pythonw` if you want to see tracebacks.
+`config.json` is generated on first launch (git-ignored). On Windows it lives next to
+`watchdog_app.pyw`; on macOS it goes to `~/Library/Application Support/Watchdog/config.json` and logs
+to `~/Library/Logs/Watchdog/` (Linux: `$XDG_DATA_HOME/Watchdog/`), because the app directory may be a
+read-only bundle — an existing `config.json` next to the script is migrated on first launch.
+Use `python watchdog_app.pyw` instead of `pythonw` if you want to see tracebacks.
 
 ## Two modes
 
@@ -169,14 +172,23 @@ failure, never `--continue`. `--continue` means "newest session in this director
 backoff that can last 30 minutes, "newest" may well be a session you opened yourself in another tab.
 The watchdog pins the id and resumes exactly that conversation.
 
-**2. Reading the CLI's own retry state** (v4.0). A session whose last line is `api_error` is
-not necessarily dead — the CLI retries internally, and the file sits unchanged the whole time.
-Taking over too early means two processes writing one session. Instead of guessing from file
-silence, the watchdog reads what the CLI actually wrote: every `api_error` record carries
+**2. Reading the CLI's own retry state** (v4.0, hardened in v4.1). A session whose last line is
+`api_error` is not necessarily dead — the CLI retries internally, and the file sits unchanged the
+whole time. Taking over too early means two processes writing one session. Instead of guessing from
+file silence, the watchdog reads what the CLI actually wrote: every `api_error` record carries
 `retryAttempt` / `maxRetries` / `retryInMs`. If `attempt < maxRetries` it is still retrying —
-hands off, and wait the exact `retryInMs` it asked for. Only when retries are exhausted *and* the
-give-up message appears does it take over immediately. The `stale` quiet period remains as a
-fallback for older CLIs that don't write these fields.
+hands off until the deadline it asked for (`mtime + retryInMs + 2s`). Only when retries are
+exhausted *and* the give-up message appears does it take over immediately. The `stale` quiet period
+remains as a fallback for older CLIs that don't write these fields.
+
+v4.1 turned this into a **single deadline** instead of an open-ended hold: a CLI that dies before
+writing its give-up message can no longer keep the watchdog from ever taking over (the hold is
+capped, and silence past the deadline triggers takeover), `retryInMs` is waited once rather than
+twice, and incomplete retry fields (e.g. `retryAttempt` without `maxRetries`) fall back to `stale`
+instead of taking over immediately. Stuck detection itself was also fixed: only the **last real
+record** decides — a recovered session is no longer misread as stuck because of an older error
+further up, and a `<synthetic>` message only counts as an error when it carries
+`isApiErrorMessage: true`.
 
 **3. Process-tree kill.** On Windows, npm's `claude.cmd` is a shim: the real tree is
 `cmd.exe → node.exe`. Terminating the shim leaves an orphan `node` that keeps writing the session and
@@ -207,8 +219,11 @@ Two more things worth knowing:
 
 A session counts as stuck when the last *real* record in its tail (last 128 KB of
 `~/.claude/projects/<encoded-path>/<uuid>.jsonl`) contains `"subtype":"api_error"` or is a
-`<synthetic>` message. Bookkeeping lines (`last-prompt`, `cost-state`) are skipped so they can't mask
-an error underneath.
+`<synthetic>` message carrying `isApiErrorMessage: true`. Bookkeeping lines (`last-prompt`,
+`cost-state`) are skipped so they can't mask an error underneath — but they also don't *end* the
+scan: only the newest real record decides. If that record is a normal reply, the session is healthy
+no matter how many errors sit further up the file (fixed in v4.1; earlier versions kept scanning
+past a recovered reply and could resume a session that was already working again).
 
 Error classification:
 
@@ -236,10 +251,17 @@ Dashboards tell you the run died. This one brings it back.
 
 Stated plainly, because you'll hit them:
 
-- **macOS / Linux support is new in v4.0 and not yet verified on real hardware.**
-  The Unix kill path (process groups) and window icon are implemented, and the session-directory
-  encoding has a fuzzy-match fallback — but if the app can't find your sessions, run
-  `ls ~/.claude/projects` and check the directory name matches the encoded project path.
+- **macOS / Linux support landed in v4.0 and was hardened in v4.1, but is still not verified on
+  real hardware.** v4.1 fixed the platform-specific defects found in review: session pinning no
+  longer relies on `getctime` (which is inode-change time on Unix and could pin the wrong session),
+  GUI launches get a PATH that includes Homebrew / npm / nvm so `claude` / `codex` / `node` are
+  actually found, config and logs moved to a writable user-data directory, the single-instance
+  guard uses a per-user Unix socket instead of a machine-wide TCP port, and `Cmd+Q` now runs the
+  same cleanup as closing the window. Still untested on a Mac — if the app can't find your
+  sessions, run `ls ~/.claude/projects` and check the directory name against the encoded project
+  path. Session lookup also indexes the `cwd` recorded inside each session file as a fallback.
+- **No packaged `.app`, no code signing, no Dock icon.** Run it with `python3 watchdog_app.pyw`;
+  the window icon is set, the Finder/Dock one is not.
 - **No "user is typing in this session" detection.** The quiet period is a cheap mitigation, not a
   real fix — a proper fix needs process-level ownership.
 - **No tray icon, no autostart.** Make a shortcut if you want it at login.
@@ -255,13 +277,14 @@ python -m py_compile watchdog_app.pyw     :: syntax check
 python watchdog_app.pyw --selftest        :: build the UI, toggle both languages, auto-exit after ~2s
 ```
 
-~2,600 lines, four layers: utilities / `Watchdog` (one instance per monitor, daemon thread) /
+~3,600 lines, four layers: utilities / `Watchdog` (one instance per monitor, daemon thread) /
 `MonitorDialog` / `App` (main window). Worker threads hand logs to the tkinter thread through a queue
-drained by `after(200ms)`. Single-instance guard binds `127.0.0.1:47812` (override with
-`WATCHDOG_PORT`). Every user-visible string goes through `tr(中文, English)`; switching languages
-writes the choice to disk and rebuilds the UI tree in place (`_rebuild_ui`).
+drained by `after(200ms)` — background threads never touch Tk directly. Single-instance guard binds
+`127.0.0.1:47812` on Windows (override with `WATCHDOG_PORT`) and a per-user Unix socket under the
+data directory on macOS / Linux. Every user-visible string goes through `tr(中文, English)`;
+switching languages writes the choice to disk and rebuilds the UI tree in place (`_rebuild_ui`).
 
-Deeper notes — architecture, the v3.1→v3.7 changelog, and the measured facts that shaped the design —
+Deeper notes — architecture, the v3.1→v4.1 changelog, and the measured facts that shaped the design —
 are in [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) (Chinese).
 
 ## License
