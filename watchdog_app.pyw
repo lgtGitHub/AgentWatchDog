@@ -42,6 +42,9 @@
         ④ macOS：续跑目标改用"启动前会话快照差集"而不是 ctime（Unix ctime 是元数据时间），
            补 GUI 启动时的 PATH、配置/日志改写用户数据目录、单实例改每用户 Unix socket、
            Tk 跨线程调用改队列、Cmd+Q 接清理、路径显示不再强转反斜杠。
+- v4.2：运行参数 / 等待与静默的 6 个数值参数支持自定义默认值——全局设置写入
+        config.json，新建监控项自动按自定义值预填；入口在监控项编辑对话框底部，
+        与「续跑语句」并列；已有监控项不受影响。
 """
 import os
 import re
@@ -89,7 +92,7 @@ LEGACY_CFG_PATH = os.path.join(APP_DIR, "config.json")
 ICON_PATH = os.path.join(APP_DIR, "watchdog.ico")
 ICON_PNG = os.path.join(APP_DIR, "watchdog.png")
 SINGLE_INSTANCE_PORT = int(os.environ.get("WATCHDOG_PORT", "47812"))
-VERSION = "4.1"
+VERSION = "4.2"
 
 RATE_RE = re.compile(
     r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota",
@@ -126,6 +129,26 @@ C = {
 # 全局偏好：语言与续跑语句。语言由工具栏按钮切换并写进 config.json；
 # 续跑语句中英文各存一条，运行时按当前语言取用（worker 线程只读）。
 PREFS = {"lang": "zh", "resume_zh": "继续", "resume_en": "continue"}
+
+# v4.2 全局默认参数：新建监控项时这 6 项按这里的值预填，用户可在对话框里改。
+# 与 PREFS 分开存，方便单独校验；写进 config.json 的 "defaults" 键。
+BUILTIN_DEFAULTS = {
+    "interval": 60,       # 巡检间隔(秒)
+    "max_retry": 30,      # 最大重试
+    "cooldown": 300,      # 重复触发冷却(秒)
+    "backoff": 60,        # 首次等待(秒)
+    "backoff_max": 300,   # 等待上限(秒)
+    "stale": 120,         # 兜底静默(秒)
+}
+PARAM_BOUNDS = {
+    "interval": (10, 3600),
+    "max_retry": (1, 200),
+    "cooldown": (30, 3600),
+    "backoff": (10, 3600),
+    "backoff_max": (10, 7200),
+    "stale": (0, 3600),
+}
+DEFAULTS = dict(BUILTIN_DEFAULTS)
 
 
 def tr(zh, en):
@@ -677,12 +700,13 @@ def default_monitor(**kw):
         "proj_dir": "",
         "task": "",
         "session_id": "",           # 空 = 最新会话；否则锁定指定会话
-        "interval": 60,
-        "max_retry": 30,
-        "cooldown": 300,            # 同一卡死状态重复触发的冷却秒数
-        "stale": 120,               # 兜底静默门槛：读不到 CLI 重试状态时，文件这么多秒没动静才接管（0=立即）
-        "backoff": 60,              # 首次续跑前等待秒数，之后逐次翻倍
-        "backoff_max": 300,         # 单次等待上限（翻倍封顶）
+        "interval": DEFAULTS["interval"],
+        "max_retry": DEFAULTS["max_retry"],
+        "cooldown": DEFAULTS["cooldown"],   # 同一卡死状态重复触发的冷却秒数
+        # 兜底静默门槛：读不到 CLI 重试状态时，文件这么多秒没动静才接管（0=立即）
+        "stale": DEFAULTS["stale"],
+        "backoff": DEFAULTS["backoff"],     # 首次续跑前等待秒数，之后逐次翻倍
+        "backoff_max": DEFAULTS["backoff_max"],  # 单次等待上限（翻倍封顶）
         "skip_perm": True,
         "err_patterns": [],       # 自定义错误正则（每行一条），命中即自动续跑
     }
@@ -709,8 +733,28 @@ def read_config():
     return {}
 
 
+def valid_defaults(d):
+    """校验自定义默认参数：每项必须是合法整数且在范围内，且首次等待<=等待上限。
+    合法返回规范化后的 dict，否则返回 None（调用方回退内置默认值，不让坏配置进内存）。"""
+    if not isinstance(d, dict):
+        return None
+    out = {}
+    for k, (lo, hi) in PARAM_BOUNDS.items():
+        v = d.get(k, BUILTIN_DEFAULTS[k])
+        try:
+            v = int(v)
+        except (TypeError, ValueError):
+            return None
+        if not lo <= v <= hi:
+            return None
+        out[k] = v
+    if out["backoff"] > out["backoff_max"]:
+        return None
+    return out
+
+
 def load_prefs():
-    """把 config.json 里的语言与续跑语句读进 PREFS（App 构建界面前调用，幂等）。"""
+    """把 config.json 里的语言、续跑语句与自定义默认参数读进全局（构建界面前调用，幂等）。"""
     data = read_config()
     if data.get("lang") in ("zh", "en"):
         PREFS["lang"] = data["lang"]
@@ -718,6 +762,12 @@ def load_prefs():
         v = data.get(k)
         if isinstance(v, str) and v.strip():
             PREFS[k] = v.strip()
+    # 先回退内置值再套用自定义，保证重复调用幂等；坏配置整份忽略
+    DEFAULTS.clear()
+    DEFAULTS.update(BUILTIN_DEFAULTS)
+    v = valid_defaults(data.get("defaults"))
+    if v:
+        DEFAULTS.update(v)
 
 
 # ---------------- 运行期进度跟随 ----------------
@@ -1712,6 +1762,8 @@ class MonitorDialog(tk.Toplevel):
         bf = tk.Frame(body, bg=C["card"])
         bf.grid(row=r, column=0, columnspan=3, sticky="we")
         self._btn(bf, tr("续跑语句", "Resume phrase"), self._edit_phrase, kind="ghost").pack(side="left")
+        self._btn(bf, tr("默认值", "Defaults"), self._edit_defaults, kind="ghost").pack(
+            side="left", padx=(self.px(8), 0))
         self._btn(bf, tr("保存", "Save"), self._save, kind="primary", width=8).pack(side="right")
         self._btn(bf, tr("取消", "Cancel"), self.destroy, kind="ghost", width=6).pack(
             side="right", padx=(0, self.px(8)))
@@ -1864,6 +1916,14 @@ class MonitorDialog(tk.Toplevel):
         """续跑语句是全局设置（不随单个监控项存），入口放在本对话框里；
         PhraseDialog 关掉后要恢复本框的独占输入（grab）。"""
         dlg = PhraseDialog(self, app=self.app)
+        self.wait_window(dlg)
+        self.grab_set()
+        self.focus_set()
+
+    def _edit_defaults(self):
+        """默认参数也是全局设置：只影响以后新建的监控项，不改本框当前值。
+        子对话框关掉后同样要恢复本框的独占输入。"""
+        dlg = DefaultsDialog(self, app=self.app)
         self.wait_window(dlg)
         self.grab_set()
         self.focus_set()
@@ -2036,6 +2096,138 @@ class PhraseDialog(tk.Toplevel):
         self.app.log("", tr("界面", "ui"),
                      tr(f"续跑语句已保存：中文「{zh}」· 英文 \"{en}\"",
                         f"Resume phrase saved: Chinese \"{zh}\" · English \"{en}\""), "ok")
+        self.destroy()
+
+
+# ---------------- 全局默认参数 ----------------
+
+class DefaultsDialog(tk.Toplevel):
+    """v4.2：自定义新建监控项时「运行参数 / 等待与静默」6 项的预填值。
+    只改全局 DEFAULTS 并写回 config.json，不影响已存在的监控项，也不改当前对话框。"""
+
+    LABELS = {
+        "interval": ("巡检间隔(秒)", "Poll every (s)"),
+        "max_retry": ("最大重试", "Max retries"),
+        "cooldown": ("重复触发冷却(秒)", "Cooldown (s)"),
+        "backoff": ("首次等待(秒)", "First wait (s)"),
+        "backoff_max": ("等待上限(秒)", "Max wait (s)"),
+        "stale": ("兜底静默(秒)", "Fallback silence (s)"),
+    }
+
+    def __init__(self, parent, app=None):
+        super().__init__(parent)
+        self.title(tr("默认参数", "Default params"))
+        self.configure(bg=C["card"])
+        self.resizable(False, False)
+        self.transient(parent)
+        self.grab_set()
+        self.app = app or parent
+        self.s = getattr(parent, "s", 1.0)
+        self.font_ui = getattr(parent, "font_ui", ("Segoe UI", 9))
+        self.vars = {k: tk.StringVar(value=str(DEFAULTS[k])) for k in self.LABELS}
+
+        pad = self.px(20)
+        body = tk.Frame(self, bg=C["card"], padx=pad, pady=pad)
+        body.pack(fill="both", expand=True)
+        self.body = body
+        body.grid_columnconfigure(1, weight=1)
+
+        tk.Label(body, text=tr("新建监控项时这 6 项的预填值。改这里不会影响已有监控项，"
+                               "也不会改当前正在编辑的这一项。",
+                               "Prefill values for these 6 fields when adding a new monitor. "
+                               "Existing monitors and the one currently being edited are unaffected."),
+                 bg=C["card"], fg=C["sub"], font=(self.font_ui[0], 8),
+                 anchor="w", justify="left", wraplength=self.px(370)).grid(
+            row=0, column=0, columnspan=2, sticky="we", pady=(0, self.px(10)))
+
+        r = 1
+        self._group(r, "运行参数", "Run params"); r += 1
+        for k in ("interval", "max_retry", "cooldown"):
+            self._param_row(r, k); r += 1
+        self._group(r, "等待与静默", "Wait & silence"); r += 1
+        for k in ("backoff", "backoff_max", "stale"):
+            self._param_row(r, k); r += 1
+
+        btns = tk.Frame(body, bg=C["card"])
+        btns.grid(row=r, column=0, columnspan=2, sticky="we", pady=(self.px(10), 0))
+        self._btn(btns, tr("恢复内置", "Built-in"), self._restore, kind="ghost").pack(side="left")
+        self._btn(btns, tr("保存", "Save"), self._save, kind="primary", width=8).pack(side="right")
+        self._btn(btns, tr("取消", "Cancel"), self.destroy, kind="ghost", width=6).pack(
+            side="right", padx=(0, self.px(8)))
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.update_idletasks()
+        self._center(parent)
+
+    # ---- 小工具（与 PhraseDialog 同款外观） ----
+    def px(self, n):
+        return max(1, int(round(n * self.s)))
+
+    def _group(self, row, zh, en):
+        tk.Label(self.body, text=tr(zh, en), bg=C["card"], fg=C["muted"],
+                 font=(self.font_ui[0], 8), anchor="w").grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=(self.px(4), self.px(2)))
+
+    def _param_row(self, row, key):
+        zh, en = self.LABELS[key]
+        lo, hi = PARAM_BOUNDS[key]
+        tk.Label(self.body, text=tr(zh, en), bg=C["card"], fg=C["sub"],
+                 font=self.font_ui, anchor="w").grid(row=row, column=0, sticky="w",
+                                                     pady=(0, self.px(6)))
+        ttk.Spinbox(self.body, from_=lo, to=hi, textvariable=self.vars[key], width=8,
+                    style="WD.TSpinbox").grid(row=row, column=1, sticky="w",
+                                              padx=(self.px(10), 0), pady=(0, self.px(6)))
+
+    def _btn(self, parent, text, cmd, kind="soft", width=None):
+        style = {
+            "primary": (C["accent"], "white", C["accent_dark"]),
+            "soft": (C["chip"], C["text"], C["chip_hover"]),
+            "ghost": (C["card"], C["sub"], C["chip"]),
+        }[kind]
+        b = tk.Button(parent, text=text, command=cmd, font=(self.font_ui[0], 9),
+                      bg=style[0], fg=style[1], activebackground=style[2], activeforeground=style[1],
+                      relief="flat", bd=0, highlightthickness=0, cursor="hand2",
+                      padx=self.px(10), pady=self.px(4))
+        if width:
+            b.config(width=width)
+        b.bind("<Enter>", lambda _e, w=b, c=style[2]: w.config(bg=c))
+        b.bind("<Leave>", lambda _e, w=b, c=style[0]: w.config(bg=c))
+        return b
+
+    def _center(self, parent):
+        try:
+            w, h = self.winfo_width(), self.winfo_height()
+            px, py = parent.winfo_rootx(), parent.winfo_rooty()
+            pw, ph = parent.winfo_width(), parent.winfo_height()
+            self.geometry(f"+{px + (pw - w) // 2}+{py + max(20, (ph - h) // 3)}")
+        except tk.TclError:
+            pass
+
+    def _restore(self):
+        for k, v in BUILTIN_DEFAULTS.items():
+            self.vars[k].set(str(v))
+
+    def _save(self):
+        try:
+            raw = {k: self.vars[k].get() for k in self.LABELS}
+        except tk.TclError:
+            return
+        v = valid_defaults(raw)
+        if v is None:
+            messagebox.showerror(tr("错误", "Error"),
+                                 tr("间隔 10~3600 秒，重试 1~200 次，冷却 30~3600 秒；\n"
+                                    "首次等待 10~3600 秒，且不能大于等待上限（10~7200 秒）；\n"
+                                    "兜底静默 0~3600 秒",
+                                    "Interval 10–3600 s, retries 1–200, cooldown 30–3600 s;\n"
+                                    "first wait 10–3600 s and must not exceed max wait (10–7200 s);\n"
+                                    "fallback silence 0–3600 s"), parent=self)
+            return
+        DEFAULTS.clear()
+        DEFAULTS.update(v)
+        self.app._save_config()
+        self.app.log("", tr("配置", "config"),
+                     tr("默认参数已保存，以后新建的监控项按此预填",
+                        "Default parameters saved; new monitors will be prefilled"), "ok")
         self.destroy()
 
 
@@ -2861,6 +3053,7 @@ class App(tk.Tk):
             "lang": PREFS.get("lang", "zh"),
             "resume_zh": PREFS.get("resume_zh", "继续"),
             "resume_en": PREFS.get("resume_en", "continue"),
+            "defaults": dict(DEFAULTS),
         }
         try:
             os.makedirs(DATA_DIR, exist_ok=True)

@@ -143,7 +143,8 @@ macOS 上写到 `~/Library/Application Support/Watchdog/config.json`、日志写
 全局：`auto_restore`（启动时恢复上次运行，默认关）、`notify`（事件气泡，默认开）、`lang`（界面语言
 `zh` / `en`，默认 `zh`）、`resume_zh` / `resume_en`（续跑语句——每次续跑发给 CLI 的那句话，中英文各存一条、
 按当前界面语言取用，默认「继续」 / `"continue"`，留空恢复默认；监控项编辑对话框左下的
-「续跑语句」可编辑）。
+「续跑语句」可编辑）。上表 6 个数值参数的默认值可在同一对话框的「默认值」里全局自定义，
+存到 `config.json` 的 `defaults` 键，只影响之后新建的监控项（已有监控项保持原值）。
 
 > [!WARNING]
 > `skip_perm` 对应 `claude --dangerously-skip-permissions` /

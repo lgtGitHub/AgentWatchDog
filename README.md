@@ -154,7 +154,9 @@ Global: `auto_restore` (restore last run on launch, default off), `notify` (desk
 `lang` (UI language, `zh` / `en`, default `zh`), `resume_zh` / `resume_en` (the phrase sent to the CLI
 on each resume — one per language, applied by the current UI language, default `继续` / `"continue"`,
 empty restores the default). Editable from the **Resume phrase** button inside the add/edit
-monitor dialog.
+monitor dialog. The six numeric prefill values above are globally customizable from the **Defaults**
+button in the same dialog; they are stored under `defaults` in `config.json` and apply only to
+monitors created afterwards (existing monitors keep their own values).
 
 > [!WARNING]
 > `skip_perm` maps to `claude --dangerously-skip-permissions` /

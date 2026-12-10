@@ -40,5 +40,13 @@
   "running_ids": [],
   "lang": "zh",
   "resume_zh": "继续",
-  "resume_en": "continue"
+  "resume_en": "continue",
+  "defaults": {
+    "interval": 60,
+    "max_retry": 30,
+    "cooldown": 300,
+    "backoff": 60,
+    "backoff_max": 300,
+    "stale": 120
+  }
 }
