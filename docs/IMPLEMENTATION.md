@@ -1,6 +1,6 @@
 # 看门狗 — 实现说明
 
-> 当前版本 v4.2（2026-12-10）。应用对外名称已简化为「看门狗」（原「AI 编程助手看门狗」）。
+> 当前版本 v4.3（2026-12-10）。应用对外名称已简化为「看门狗」（原「AI 编程助手看门狗」）。
 > v3.1 修复"目标会话下拉只有一个选项"；v3.2 重构界面并修复一批逻辑缺陷；
 > v3.3 改造日志（运行期实时进度 + 人话措辞）；v3.4 分清"Claude 内部重发"与"看门狗发继续"，
 > 退避参数进界面，锁定会话改用 `--resume <id>` 精确续跑，气泡停留延长到 10 秒；
@@ -12,7 +12,28 @@
 > v4.0 接管判定改读 CLI 重试状态（retryAttempt/maxRetries/retryInMs）+ 支持 macOS / Linux。
 > v4.1 修复 v4.0 引入的误判与静默时间偏差，并补齐 macOS 的会话锁定 / CLI 环境 / 可写目录。
 > v4.2 「运行参数 / 等待与静默」新增可自定义的全局默认值。
+> v4.3 托盘常驻（关窗缩到托盘、监控继续跑）+ 开机自启（Windows/macOS/Linux）。
 > 优化前请先读本文件末尾的"验证过的关键事实"，避免改坏实测可用的逻辑。
+
+## v4.3 更新摘要（托盘常驻 + 开机自启）
+
+**需求**：程序需要长期挂着盯会话，关掉窗口不应该把监控一起关掉；同时希望开机后自动运行。
+
+| 功能 | 实现 |
+|---|---|
+| 托盘常驻 | 状态栏新增「关闭时最小化到托盘」（默认开）。点 X 只 `withdraw()` 窗口并保存配置，监控线程继续跑；托盘图标左键/双击唤窗，右键菜单「显示窗口 / 打开日志目录 / 退出」 |
+| 托盘依赖 | `pystray` + `Pillow`；做成可选依赖——缺失时开关置灰、启动写一条警告日志，主界面与监控不受影响。图标优先复用 `watchdog.png` / `watchdog.ico`，都没有则画占位图 |
+| 真正退出 | 只有托盘菜单「退出」（以及 macOS Cmd+Q）走完整 `_quit()`：保存配置 → 停全部监控并等线程 → 刷日志 → 停托盘 → 销毁窗口。Cmd+Q 不能再走 `_on_close`，否则会变成"缩托盘" |
+| 跨线程 | 托盘在独立线程跑消息循环，回调只往 `app._act_q` 放 `activate` / `open_logs` / `quit`，由主线程 `_pump_activation()` 统一执行，和单实例唤窗走同一条通道 |
+| 开机自启 | 状态栏新增「开机自启」（默认关），切换即时生效；Windows 写 HKCU `...\CurrentVersion\Run`，macOS 写 `~/Library/LaunchAgents/com.watchdog.autostart.plist` 并 `launchctl load`，Linux 写 `~/.config/autostart/Watchdog.desktop`。只动当前用户，不需管理员 |
+| 自启命令 | 源码运行用 `pythonw.exe` 而非 `python.exe`（开机不弹黑窗）；打包运行直接指向 exe。配置里为 true 时启动后补一次启动项，用户手删也能自愈 |
+| 持久化 | `config.json` 新增 `"close_to_tray"`、`"autostart"` 两个键，缺省值 true / false；语言切换重建托盘菜单以跟随中英文 |
+
+**验证**：`py_compile` + `--selftest` 通过；模块级验证 `tray_available()` 为真、自启命令指向 pythonw + 本脚本；
+Windows 实测注册表开启→写入正确命令、关闭→条目消失（测试前无条目，无需还原）；
+托盘实测 `start()` 后线程存活、`_on_close()` 后窗口进入 `withdrawn` 且未被销毁，`_quit()` 正常收尾。
+
+**未覆盖**：macOS LaunchAgent / Linux XDG autostart 仅源码级实现，未真机验证；托盘气泡通知在部分 Linux 桌面环境可能不支持（已静默降级）。
 
 ## v4.2 更新摘要（可自定义默认参数）
 
@@ -514,8 +535,26 @@ AUTH_RE = re.compile(r"\b401\b|Unauthorized|authentication|invalid.{0,20}key|for
   - `_build_cmd` 五分支回归：claude 锁定/未锁/新任务、codex 续跑锁定 均与 v3.9 一致
   - **未在 macOS / Linux 实机验证**：编码规则、进程组杀、图标需真机确认。
     编码已加模糊匹配兜底，但若仍找不到会话目录，先 `ls ~/.claude/projects` 核对目录名
+- v4.3 依据与回归：
+  - 托盘图标必须在独立线程跑 `icon.run()`，主线程只管 Tk；回调里直接调 `deiconify/destroy`
+    会踩跨线程，所以统一走 `_act_q` 队列
+  - `_on_close` 与 `_quit` 必须分开：前者只缩窗口（配置已存、监控不停），后者才做完整收尾；
+    macOS `tk::mac::Quit` 必须绑 `_quit`，否则 Cmd+Q 会"退出变成缩托盘"
+  - pystray 的菜单文字在图标创建时固定，语言切换后要 stop + start 重建图标，
+    否则托盘菜单还是旧语言
+  - Windows 自启命令实测写入值为
+    `"C:\Python314\pythonw.exe" "C:\Users\Administrator\WatchdogApp\watchdog_app.pyw"`；
+    用 `python.exe` 会在开机时弹控制台黑窗，不要改回去
+  - 没有 pystray 时 `_load_config()` 会强制把 `close_to_tray` 读成 False——
+    这是为了防止"关窗后程序消失却唤不回来"，不要图省事去掉
 
 ## 自测方法
+首次运行（或换机器）先装托盘依赖：
+```bat
+C:\Python314\python.exe -m pip install pystray Pillow
+```
+macOS / Linux：`python3 -m pip install pystray Pillow`（不装也能跑，只是托盘开关置灰）
+
 ```bat
 C:\Python314\python.exe -m py_compile C:\Users\Administrator\WatchdogApp\watchdog_app.pyw
 C:\Python314\python.exe C:\Users\Administrator\WatchdogApp\watchdog_app.pyw --selftest

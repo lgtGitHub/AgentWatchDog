@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#环境要求)
-[![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#环境要求)
+[![Dependencies](https://img.shields.io/badge/dependencies-optional-blue.svg)](#环境要求)
 
 > **半夜三点 agent 挂了，看门狗替你敲下「继续」。**
 >
@@ -59,7 +59,12 @@ npm install -g @anthropic-ai/claude-code   # 提供 claude
 npm install -g @openai/codex               # 提供 codex
 ```
 
-不用 pip install，不用虚拟环境，没有 node_modules。**单文件、纯 Python 标准库**，克隆下来就能跑。
+不用虚拟环境，没有 node_modules。核心是**单文件、纯 Python 标准库**，克隆下来就能跑。
+v4.3 起托盘常驻需要两个可选的小依赖：
+
+```bash
+pip install -r requirements.txt    # pystray + Pillow；不装也能正常运行，只是托盘开关置灰
+```
 
 ## 快速开始
 
@@ -71,8 +76,17 @@ pythonw watchdog_app.pyw
 
 1. 点「添加」，选项目目录和引擎
 2. 在「任务描述」里写下要跑的活（托管模式），如「继续完成 TODO.md 里的任务，全部完成前不要停」
-3. 点「启动」。窗口关掉也没关系，任务照跑
+3. 点「启动」。窗口关掉也没关系——会缩到系统托盘，任务照跑
 4. 界面默认中文；点工具栏「EN」切英文（英文界面下按钮显示「中文」）。运行中的监控不受影响，新日志跟随新语言
+
+## 托盘常驻与开机自启（v4.3+）
+
+- **关窗 = 缩到托盘**（默认开）：窗口隐藏、监控继续。左键点托盘图标唤回窗口，右键菜单有
+  「显示窗口 / 打开日志目录 / 退出」；从托盘退出才会走完整收尾（停监控、刷日志）。
+- **开机自启**（默认关）：状态栏勾选即时生效——Windows 写 HKCU `Run` 键，macOS 写 LaunchAgent plist，
+  Linux 写 XDG `.desktop`；只动当前用户，不需要管理员权限。
+- 两项都存进 `config.json`（`close_to_tray`、`autostart`）。托盘需要 `pystray` + `Pillow`；
+  缺失时开关置灰，其它功能不受影响。
 
 首次启动自动生成 `config.json`（已被 .gitignore 忽略）。Windows 上它就放在 `watchdog_app.pyw` 旁边；
 macOS 上写到 `~/Library/Application Support/Watchdog/config.json`、日志写到 `~/Library/Logs/Watchdog/`
@@ -227,7 +241,8 @@ terminate shim 会留下孤儿 `node` 继续写会话、继续攥着 stdin 句�
 - **没有打包好的 `.app`、没有签名、没有 Dock 图标。** 直接 `python3 watchdog_app.pyw` 跑；
   窗口图标有，Finder/Dock 图标没有。
 - **没有「用户正在敲这个会话」的检测。** 静默门槛是低成本缓解，不是真解——彻底解决需要进程级归属判断。
-- **无托盘常驻、无开机自启。** 想要就自己建个快捷方式。
+- **托盘和自启是可选能力。** 托盘依赖 `pystray` + `Pillow`；macOS LaunchAgent 与 Linux XDG 自启
+  已实现但未真机验证（Windows 路径已实测）。部分 Linux 桌面不支持托盘气泡通知，会静默降级。
 - **统计重启归零。** 没历史，日志也没保留天数策略。
 - **只读尾部**（每次 128KB，非增量）——盯几个没问题，盯十几个就有 I/O 浪费。
 - **盯会话模式仅 Claude。** Codex 不暴露可读的会话文件。
@@ -239,13 +254,14 @@ python -m py_compile watchdog_app.pyw     :: 语法检查
 python watchdog_app.pyw --selftest        :: 构建主窗口 + 对话框 + 双语切换重建，约 2 秒自动退出
 ```
 
-约 3600 行，四层结构：工具函数层 / `Watchdog` 类（每监控项一个实例，daemon 线程）/ `MonitorDialog` /
-`App`（主窗口）。worker 线程经日志队列 + `after(200ms)` 泵回 tkinter 主线程，后台线程不直接碰 Tk。
+约 3900 行，四层结构：工具函数层 / `Watchdog` 类（每监控项一个实例，daemon 线程）/ `MonitorDialog` /
+`App`（主窗口）。worker 线程经日志队列 + `after(200ms)` 泵回 tkinter 主线程，后台线程不直接碰 Tk；
+托盘图标的回调同样只往 `_act_q` 队列放命令，由主线程统一执行。
 单实例保护在 Windows 上占用 `127.0.0.1:47812`（可用 `WATCHDOG_PORT` 改端口），macOS / Linux 上改用
 数据目录下的每用户 Unix socket。所有用户可见文案走 `tr(中文, English)` 在产出点取值，
 切语言 = 写盘 + `_rebuild_ui()` 整树重建界面（数据与日志缓冲不动）。
 
-架构分层、v3.1–v4.1 演进记录、踩坑与实测结论见 [开发笔记](docs/IMPLEMENTATION.md)。
+架构分层、v3.1–v4.3 演进记录、踩坑与实测结论见 [开发笔记](docs/IMPLEMENTATION.md)。
 
 ## License
 

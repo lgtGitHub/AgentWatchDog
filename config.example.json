@@ -37,6 +37,8 @@
   ],
   "auto_restore": false,
   "notify": true,
+  "close_to_tray": true,
+  "autostart": false,
   "running_ids": [],
   "lang": "zh",
   "resume_zh": "继续",

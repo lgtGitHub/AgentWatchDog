@@ -2,3 +2,9 @@ __pycache__/
 *.pyc
 logs/
 config.json
+config*_backup.json
+*_backup.pyw
+*_backup.ico
+screenshot_*.png
+*.lnk
+*.tmp

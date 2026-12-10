@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-看门狗 v3.4 — Claude Code / Codex 限速自动续跑工具
+看门狗 v4.3 — Claude Code / Codex 限速自动续跑工具
 - 多监控项并行：每项独立 引擎/项目/模式/会话，互不影响，可分别启停
 - 托管模式：任务由本程序启动（claude -p / codex exec），429 限速自动退避续跑
 - 盯会话模式（仅 Claude）：监测最新或指定会话文件，卡死自动发"继续"接管
@@ -45,6 +45,10 @@
 - v4.2：运行参数 / 等待与静默的 6 个数值参数支持自定义默认值——全局设置写入
         config.json，新建监控项自动按自定义值预填；入口在监控项编辑对话框底部，
         与「续跑语句」并列；已有监控项不受影响。
+- v4.3：托盘常驻 + 开机自启——关窗默认最小化到系统托盘（监控继续跑），托盘图标
+        可唤窗 / 打开日志 / 退出；开机自启开关写入配置并即时生效
+        （Windows 注册表 Run 键 / macOS LaunchAgent / Linux XDG autostart）。
+        pystray 为可选依赖，缺失时自动禁用托盘开关，主程序照常运行。
 """
 import os
 import re
@@ -60,10 +64,20 @@ import queue
 import threading
 import subprocess
 import datetime
+import shlex
+import plistlib
 import unicodedata
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, filedialog, messagebox
+
+# 托盘是可选依赖：没装 pystray 时程序照常启动，只是托盘开关置灰
+try:
+    import pystray
+    from PIL import Image, ImageDraw
+except Exception:                       # pragma: no cover - 取决于运行环境
+    pystray = None
+    Image = ImageDraw = None
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -92,7 +106,13 @@ LEGACY_CFG_PATH = os.path.join(APP_DIR, "config.json")
 ICON_PATH = os.path.join(APP_DIR, "watchdog.ico")
 ICON_PNG = os.path.join(APP_DIR, "watchdog.png")
 SINGLE_INSTANCE_PORT = int(os.environ.get("WATCHDOG_PORT", "47812"))
-VERSION = "4.2"
+VERSION = "4.3"
+
+# 开机自启：Windows 写 HKCU Run 键，macOS 写 LaunchAgent，Linux 写 XDG autostart。
+# 只动当前用户，不需要管理员权限；名称固定，重复开启只会覆盖同一个条目。
+AUTOSTART_KEY = "WatchdogAIAssistant"
+_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+_LAUNCHD_LABEL = "com.watchdog.autostart"
 
 RATE_RE = re.compile(
     r"\b429\b|TooManyRequests|Request rejected|tpm/rpm|rate\s*limit|usage\s*limit|quota",
@@ -768,6 +788,144 @@ def load_prefs():
     v = valid_defaults(data.get("defaults"))
     if v:
         DEFAULTS.update(v)
+
+
+# ---------------- 托盘常驻 / 开机自启 ----------------
+
+def tray_available():
+    """pystray + Pillow 是否齐全；缺失时界面把托盘开关置灰。"""
+    return pystray is not None and Image is not None
+
+
+def _tray_image():
+    """优先复用现成图标，缺文件时画一个占位图，保证托盘一定能起来。"""
+    for p in (ICON_PNG, ICON_PATH):
+        if os.path.exists(p):
+            try:
+                return Image.open(p)
+            except Exception:
+                pass
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((6, 6, 58, 58), fill=(47, 111, 235, 255))
+    d.line((20, 34, 44, 34), fill="white", width=5)
+    return img
+
+
+class TrayIcon:
+    """系统托盘图标。pystray 在独立线程跑消息循环，回调只往 Tk 队列放命令，
+    不跨线程直接调 Tkinter（沿用 socket 唤窗那套约定）。"""
+
+    def __init__(self, app):
+        self.app = app
+        self.icon = None
+        self.thread = None
+
+    def is_running(self):
+        return self.icon is not None and self.thread is not None and self.thread.is_alive()
+
+    def start(self):
+        if not tray_available() or self.is_running():
+            return False
+        menu = pystray.Menu(
+            pystray.MenuItem(lambda *_a: tr("显示窗口", "Show window"),
+                             lambda *_a: self.app._act_q.put("activate"), default=True),
+            pystray.MenuItem(lambda *_a: tr("打开日志目录", "Open logs"),
+                             lambda *_a: self.app._act_q.put("open_logs")),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem(lambda *_a: tr("退出", "Quit"),
+                             lambda *_a: self.app._act_q.put("quit")),
+        )
+        self.icon = pystray.Icon("watchdog", _tray_image(), f"看门狗 v{VERSION}", menu)
+        self.thread = threading.Thread(target=self.icon.run, daemon=True, name="watchdog-tray")
+        self.thread.start()
+        return True
+
+    def stop(self):
+        if self.icon is not None:
+            try:
+                self.icon.stop()
+            except Exception:
+                pass
+        self.icon = None
+        self.thread = None
+
+    def notify(self, message):
+        if self.icon is None:
+            return
+        try:
+            self.icon.notify(message, tr("看门狗", "Watchdog"))
+        except Exception:
+            pass
+
+
+def _autostart_argv():
+    """开机自启要执行的命令：打包后直接跑 exe，否则用 pythonw 跑源码（不弹黑窗）。"""
+    if getattr(sys, "frozen", False):
+        return [os.path.abspath(sys.executable)]
+    exe = os.path.abspath(sys.executable)
+    if os.name == "nt":
+        base, name = os.path.split(exe)
+        if name.lower() == "python.exe":
+            alt = os.path.join(base, "pythonw.exe")
+            if os.path.exists(alt):
+                exe = alt
+    return [exe, os.path.abspath(__file__)]
+
+
+def _win_quote(s):
+    """CreateProcess 参数引号规则：整体包起来，内部双引号转义。"""
+    return '"%s"' % s.replace('"', '\\"')
+
+
+def set_autostart(enabled):
+    """开 / 关开机自启，返回 (是否成功, 错误说明)。只动当前用户，无需管理员。"""
+    argv = _autostart_argv()
+    try:
+        if os.name == "nt":
+            import winreg
+            cmd = " ".join(_win_quote(a) for a in argv)
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
+                if enabled:
+                    winreg.SetValueEx(key, AUTOSTART_KEY, 0, winreg.REG_SZ, cmd)
+                else:
+                    try:
+                        winreg.DeleteValue(key, AUTOSTART_KEY)
+                    except FileNotFoundError:
+                        pass
+        elif sys.platform == "darwin":
+            agent_dir = os.path.expanduser("~/Library/LaunchAgents")
+            path = os.path.join(agent_dir, _LAUNCHD_LABEL + ".plist")
+            if enabled:
+                os.makedirs(agent_dir, exist_ok=True)
+                with open(path, "wb") as fh:
+                    plistlib.dump({"Label": _LAUNCHD_LABEL, "ProgramArguments": argv,
+                                   "RunAtLoad": True, "KeepAlive": False}, fh)
+                subprocess.run(["launchctl", "unload", path], capture_output=True, check=False)
+                r = subprocess.run(["launchctl", "load", path],
+                                   capture_output=True, text=True, check=False)
+                if r.returncode != 0:
+                    return False, (r.stderr or r.stdout or "launchctl load failed").strip()
+            elif os.path.exists(path):
+                subprocess.run(["launchctl", "unload", path], capture_output=True, check=False)
+                os.remove(path)
+        else:
+            auto_dir = os.path.expanduser("~/.config/autostart")
+            path = os.path.join(auto_dir, "Watchdog.desktop")
+            if enabled:
+                os.makedirs(auto_dir, exist_ok=True)
+                content = ("[Desktop Entry]\nType=Application\nName=Watchdog\n"
+                           "Comment=Auto resume Claude Code / Codex on rate limits\n"
+                           f"Exec={' '.join(shlex.quote(a) for a in argv)}\n"
+                           f"Icon={shlex.quote(ICON_PNG)}\nTerminal=false\n"
+                           "X-GNOME-Autostart-enabled=true\n")
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(content)
+            elif os.path.exists(path):
+                os.remove(path)
+        return True, ""
+    except Exception as e:
+        return False, str(e)
 
 
 # ---------------- 运行期进度跟随 ----------------
@@ -2657,12 +2815,14 @@ class App(tk.Tk):
         self.log_buf = []      # (line, level, mid)
         self.toast_q = []
         self._toasts = []
-        self._act_q = queue.Queue()   # 第二实例的唤窗请求，由主线程取（不能跨线程调 Tk）
+        self._act_q = queue.Queue()   # 第二实例/托盘图标的请求，由主线程取（不能跨线程调 Tk）
+        self.tray = TrayIcon(self)
         self._row_cache = {}
         self._sort = ("name", False)
         self._filter_mid = ""
         self._render_job = None
-        self._settings = {"auto_restore": False, "notify": True}
+        self._settings = {"auto_restore": False, "notify": True,
+                          "close_to_tray": True, "autostart": False}
         self._last_running = []
 
         self._init_vars()
@@ -2672,22 +2832,31 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         if sys.platform == "darwin":
             # macOS 的 Cmd+Q / Dock 退出走的是 tk::mac::Quit，不经过 WM_DELETE_WINDOW，
-            # 不接上的话退出时会跳过停监控、杀子进程、存配置和刷日志
+            # 不接上的话退出时会跳过停监控、杀子进程、存配置和刷日志。
+            # 注意这里必须真退出，不能走"最小化到托盘"的 _on_close。
             try:
-                self.createcommand("tk::mac::Quit", self._on_close)
+                self.createcommand("tk::mac::Quit", self._quit)
             except tk.TclError:
                 pass
         self.after(200, self._pump_log)
         self.after(300, self._pump_activation)
         self.after(500, self._tick)
         self.after(400, self._maybe_auto_restore)
+        self.after(600, self._start_tray_if_enabled)
+        self.after(800, self._sync_autostart_on_start)
 
     def _pump_activation(self):
-        """主线程里取出唤窗请求并执行（socket 线程只负责往队列里放）。"""
+        """主线程里取出唤窗/托盘请求并执行（socket、托盘线程只往队列里放）。"""
         try:
             while True:
-                self._act_q.get_nowait()
-                self.activate()
+                cmd = self._act_q.get_nowait()
+                if cmd == "activate":
+                    self.activate()
+                elif cmd == "quit":
+                    self._quit()
+                    return        # 窗口已销毁，不要再排下一次轮询
+                elif cmd == "open_logs":
+                    self._open_logs()
         except queue.Empty:
             pass
         self.after(300, self._pump_activation)
@@ -2702,6 +2871,8 @@ class App(tk.Tk):
         self.var_err_only = tk.BooleanVar(value=False)
         self.var_notify = tk.BooleanVar(value=True)
         self.var_autorestore = tk.BooleanVar(value=False)
+        self.var_close_tray = tk.BooleanVar(value=True)
+        self.var_autostart = tk.BooleanVar(value=False)
         self.v_search = tk.StringVar()
         self.v_filter = tk.StringVar(value=tr("全部监控", "All monitors"))
         # trace 只挂一次（语言切换会整树重建 UI，但不能重复挂回调）
@@ -3001,6 +3172,13 @@ class App(tk.Tk):
                   self._save_config, bg=C["bg"]).pack(side="right", padx=(0, self.px(14)))
         self._chk(foot, tr("事件提醒", "Event notifications"), self.var_notify, self._save_config,
                   bg=C["bg"]).pack(side="right", padx=(0, self.px(10)))
+        chk_tray = self._chk(foot, tr("关闭时最小化到托盘", "Minimize to tray on close"),
+                             self.var_close_tray, self._on_tray_toggle, bg=C["bg"])
+        if not tray_available():
+            chk_tray.config(state="disabled", cursor="arrow")
+        chk_tray.pack(side="right", padx=(0, self.px(10)))
+        self._chk(foot, tr("开机自启", "Start at boot"), self.var_autostart,
+                  self._on_autostart_toggle, bg=C["bg"]).pack(side="right", padx=(0, self.px(10)))
 
         self._update_headings()
         self._update_placeholder()
@@ -3028,9 +3206,15 @@ class App(tk.Tk):
                             "(edit this monitor and pick the directory again)"), "warn")
         self._settings["auto_restore"] = bool(data.get("auto_restore", False))
         self._settings["notify"] = bool(data.get("notify", True))
+        # 托盘默认开；没装 pystray 时强制关，避免"关窗后程序消失却无法唤回"
+        self._settings["close_to_tray"] = (tray_available()
+                                           and bool(data.get("close_to_tray", True)))
+        self._settings["autostart"] = bool(data.get("autostart", False))
         self._last_running = list(data.get("running_ids", []) or [])
         self.var_autorestore.set(self._settings["auto_restore"])
         self.var_notify.set(self._settings["notify"])
+        self.var_close_tray.set(self._settings["close_to_tray"])
+        self.var_autostart.set(self._settings["autostart"])
         self._refresh_filters()
         self._sync_rows()
         self._update_actions()
@@ -3049,6 +3233,8 @@ class App(tk.Tk):
             "monitors": [it["cfg"] for it in self.monitors.values()],
             "auto_restore": bool(self.var_autorestore.get()) if hasattr(self, "var_autorestore") else False,
             "notify": bool(self.var_notify.get()) if hasattr(self, "var_notify") else True,
+            "close_to_tray": bool(self.var_close_tray.get()) if hasattr(self, "var_close_tray") else False,
+            "autostart": bool(self.var_autostart.get()) if hasattr(self, "var_autostart") else False,
             "running_ids": running,
             "lang": PREFS.get("lang", "zh"),
             "resume_zh": PREFS.get("resume_zh", "继续"),
@@ -3209,6 +3395,11 @@ class App(tk.Tk):
         PREFS["lang"] = "en" if to_en else "zh"
         self._save_config()
         self._rebuild_ui()
+        # 托盘菜单文字在图标创建时就固定了，重建图标让它跟随新语言
+        if self._settings.get("close_to_tray") and self.tray.is_running():
+            self.tray.stop()
+            if not self.tray.start():
+                self.log("", "ui", "Failed to rebuild tray menu", "warn")
         if to_en:
             self.log("", "ui", "UI language switched to English", "ok")
         else:
@@ -3422,13 +3613,30 @@ class App(tk.Tk):
         except tk.TclError:
             pass
 
-    def _on_close(self):
-        self._save_config()
+    def _destroy_toasts(self):
         for t in list(self._toasts):
             try:
                 t.destroy()
             except tk.TclError:
                 pass
+        self._toasts = []
+
+    def _on_close(self):
+        """点 X：按设置决定缩到托盘（监控继续跑）还是真退出。"""
+        self._save_config()
+        if self._settings.get("close_to_tray") and self.tray.is_running():
+            self._destroy_toasts()
+            self.withdraw()
+            self.tray.notify(tr("已最小化到托盘，监控仍在运行；右键托盘图标可退出。",
+                                "Minimized to tray, monitors still running; "
+                                "right-click the tray icon to quit."))
+            return
+        self._quit()
+
+    def _quit(self):
+        """真正退出：停监控、刷日志、停托盘、销毁窗口。"""
+        self._save_config()
+        self._destroy_toasts()
         self._stop_all()
         deadline = time.time() + 3.0
         for it in self.monitors.values():
@@ -3439,7 +3647,61 @@ class App(tk.Tk):
         with self.log_lock:
             items, self.log_q = self.log_q[:], []
         self._file_log_batch(items)
+        self.tray.stop()
         self.destroy()
+
+    def _start_tray_if_enabled(self):
+        if not self._settings.get("close_to_tray"):
+            return
+        if not tray_available():
+            self.log("", tr("系统", "system"),
+                     tr("[警告] 未安装 pystray，托盘常驻不可用；请执行 pip install pystray",
+                        "[Warning] pystray not installed; tray mode unavailable. "
+                        "Run: pip install pystray"), "warn")
+            return
+        if not self.tray.start():
+            self.log("", tr("系统", "system"),
+                     tr("[错误] 托盘图标启动失败，关窗将改为直接退出",
+                        "[Error] failed to start tray icon; closing window will quit"), "error")
+
+    def _on_tray_toggle(self):
+        enabled = bool(self.var_close_tray.get())
+        self._settings["close_to_tray"] = enabled
+        if enabled and not self.tray.start():
+            self.var_close_tray.set(False)
+            self._settings["close_to_tray"] = False
+            messagebox.showerror(
+                tr("看门狗", "Watchdog"),
+                tr("托盘图标启动失败（需要 pystray 和 Pillow）。",
+                   "Failed to start the tray icon (pystray and Pillow required)."))
+        elif not enabled:
+            self.tray.stop()
+        self._save_config()
+
+    def _on_autostart_toggle(self):
+        enabled = bool(self.var_autostart.get())
+        ok, err = set_autostart(enabled)
+        if not ok:
+            self.var_autostart.set(not enabled)
+            messagebox.showerror(
+                tr("看门狗", "Watchdog"),
+                tr(f"设置开机自启失败：{err}", f"Failed to set autostart: {err}"))
+        else:
+            self.log("", tr("系统", "system"),
+                     tr(f"[设置] 开机自启已{'开启' if enabled else '关闭'}",
+                        f"[Settings] autostart {'enabled' if enabled else 'disabled'}"), "ok")
+        self._settings["autostart"] = bool(self.var_autostart.get())
+        self._save_config()
+
+    def _sync_autostart_on_start(self):
+        """配置里开着自启就补齐启动项（用户手动删掉后也能自愈）。"""
+        if not self._settings.get("autostart"):
+            return
+        ok, err = set_autostart(True)
+        if not ok:
+            self.log("", tr("系统", "system"),
+                     tr(f"[警告] 开机自启同步失败：{err}",
+                        f"[Warning] failed to sync autostart: {err}"), "warn")
 
     def _open_logs(self):
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -3772,6 +4034,10 @@ def notify_running_instance():
 
 
 def selftest():
+    # v4.3 静态自检：托盘依赖齐全、自启命令指向本程序（不写系统启动项）
+    assert tray_available(), "pystray / Pillow missing"
+    argv = _autostart_argv()
+    assert argv and os.path.basename(argv[-1]) == "watchdog_app.pyw", argv
     app = App()
     app.log("", tr("自检", "selftest"), tr("UI 构建成功（中文）", "UI built OK (Chinese)"), "ok")
     dlg = MonitorDialog(app, default_monitor(proj_dir=APP_DIR), lambda _c: None, is_new=True)
@@ -3785,7 +4051,7 @@ def selftest():
     app.after(900, lambda: app.log("", "selftest", "UI rebuilt in English", "ok"))
     app.after(1100, app._switch_lang)
     app.after(1300, lambda: app.log("", "自检", "已切回中文界面", "ok"))
-    app.after(1600, app.destroy)
+    app.after(1600, lambda: (app.tray.stop(), app.destroy()))
     app.mainloop()
     print("SELFTEST OK")
 

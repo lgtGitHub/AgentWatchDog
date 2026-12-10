@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.8%2B-blue.svg)](https://www.python.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#requirements)
-[![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](#requirements)
+[![Dependencies](https://img.shields.io/badge/dependencies-optional-blue.svg)](#requirements)
 [![Single file](https://img.shields.io/badge/source-single%20file-orange.svg)](watchdog_app.pyw)
 
 > **Your coding agent dies at 3 AM. AgentWatchDog types "continue" for you.**
@@ -62,8 +62,12 @@ npm install -g @anthropic-ai/claude-code   # provides `claude`
 npm install -g @openai/codex               # provides `codex`
 ```
 
-No pip install. No virtualenv. No `node_modules` for this tool. One `.pyw` file, Python standard
-library only.
+No virtualenv, no `node_modules` for this tool. The core is one `.pyw` file built on the Python
+standard library. For the system-tray icon (v4.3+), optionally install two small packages:
+
+```bash
+pip install -r requirements.txt    # pystray + Pillow; without them the app still runs, tray option is greyed out
+```
 
 ## Quick start
 
@@ -75,8 +79,18 @@ pythonw watchdog_app.pyw
 
 1. Click **Add**, pick a project folder and an engine.
 2. Paste the task into **Task** (managed mode) — e.g. *"keep working through TODO.md until everything is done, don't stop"*.
-3. Click **Start**. Close the window if you like; the run continues.
+3. Click **Start**. Close the window if you like — it minimizes to the system tray and the run continues.
 4. The UI starts in Chinese. Click **EN** in the toolbar to switch to English (the button reads **中文** in English mode). Running monitors are unaffected; new log lines follow the new language.
+
+## Tray & autostart (v4.3+)
+
+- **Close = minimize to tray** (on by default): the window hides, monitors keep running. Click the tray
+  icon to bring the window back; right-click for **Show window / Open logs / Quit**. Quitting from the
+  tray runs the full shutdown (stop monitors, flush logs).
+- **Start at boot** (off by default): the status-bar checkbox takes effect immediately — Windows writes
+  an HKCU `Run` entry, macOS a `LaunchAgent` plist, Linux an XDG `.desktop` file. No admin rights needed.
+- Both settings persist in `config.json` (`close_to_tray`, `autostart`). Tray needs `pystray` + `Pillow`;
+  if they are missing the checkbox is disabled and nothing else changes.
 
 `config.json` is generated on first launch (git-ignored). On Windows it lives next to
 `watchdog_app.pyw`; on macOS it goes to `~/Library/Application Support/Watchdog/config.json` and logs
@@ -266,7 +280,9 @@ Stated plainly, because you'll hit them:
   the window icon is set, the Finder/Dock one is not.
 - **No "user is typing in this session" detection.** The quiet period is a cheap mitigation, not a
   real fix — a proper fix needs process-level ownership.
-- **No tray icon, no autostart.** Make a shortcut if you want it at login.
+- **Tray and autostart are optional.** Tray needs `pystray` + `Pillow`; macOS LaunchAgent and Linux
+  XDG autostart are implemented but not verified on real hardware (Windows path is tested). Tray
+  balloon notifications may be unsupported on some Linux desktops — they fail silently.
 - **Stats reset on restart.** No history, no log rotation policy.
 - **Tail-only reads** (128 KB per poll, not incremental) — fine for a few monitors, wasteful if you
   watch a dozen.
@@ -286,7 +302,7 @@ drained by `after(200ms)` — background threads never touch Tk directly. Single
 data directory on macOS / Linux. Every user-visible string goes through `tr(中文, English)`;
 switching languages writes the choice to disk and rebuilds the UI tree in place (`_rebuild_ui`).
 
-Deeper notes — architecture, the v3.1→v4.1 changelog, and the measured facts that shaped the design —
+Deeper notes — architecture, the v3.1→v4.3 changelog, and the measured facts that shaped the design —
 are in [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) (Chinese).
 
 ## License
