@@ -8,3 +8,7 @@ config*_backup.json
 screenshot_*.png
 *.lnk
 *.tmp
+
+# 本地开发残留：根目录的旧版笔记（正式版在 docs/）与快捷方式生成脚本
+/IMPLEMENTATION.md
+/make_lnk.py
